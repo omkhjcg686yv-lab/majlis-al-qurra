@@ -9,6 +9,7 @@ from bot.content.seed_books import BOOKS
 from bot.content.seed_hadith import HADITHS
 from bot.content.seed_haram import HARAM_VIDEOS
 from bot.content.seed_reciters import RECITERS
+from bot.content.seed_reciters_catalog import CATALOG_RECITERS
 from bot.database.models import Book, Dhikr, DhikrCategory, Hadith, HaramMedia, Reciter
 
 
@@ -73,6 +74,20 @@ async def seed_all(session: AsyncSession) -> dict[str, int]:
             for field, value in r.items():
                 if field != "slug":
                     setattr(rec, field, value)
+
+    # فهرس mp3quran الكامل: يُضاف كل قارئ وكل نسخة لم تكن موجودة.
+    # نمنع التكرار بالرابط (edition) لأن بعض النسخ المنسّقة تستخدم نفس خادم الصوت.
+    all_reciters = (await session.execute(select(Reciter))).scalars().all()
+    existing_editions = {r.edition: r for r in all_reciters}
+    existing_slugs = {r.slug for r in all_reciters}
+    for item in CATALOG_RECITERS:
+        if item["slug"] in existing_slugs or item["edition"] in existing_editions:
+            continue
+        row = Reciter(**item)
+        session.add(row)
+        existing_slugs.add(item["slug"])
+        existing_editions[item["edition"]] = row
+        counts["reciters"] += 1
 
     existing_haram = {
         row.url: row

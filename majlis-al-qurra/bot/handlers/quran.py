@@ -94,29 +94,36 @@ def _style_label(reciter: Reciter) -> str:
     return "مجوَّد" if reciter.style == "mujawwad" else "مرتَّل"
 
 
-async def _reciters_page(session: AsyncSession, page: int) -> tuple[list[Reciter], int]:
+async def _reciter_groups_page(session: AsyncSession, page: int):
+    """قائمة القراء مجمّعة بالاسم: صف واحد لكل قارئ مع عدد نسخه.
+
+    الفهرس الكامل يضم 300+ نسخة لأكثر من 280 قارئًا؛ عرض نسخة في كل زر يجعل
+    القائمة عشرات الصفحات، فنعرض القارئ مرة ثم نعرض نسخه عند اختياره.
+    """
     total = (
-        await session.execute(select(func.count(Reciter.id)).where(Reciter.is_active.is_(True)))
+        await session.execute(
+            select(func.count(func.distinct(Reciter.name_ar))).where(Reciter.is_active.is_(True))
+        )
     ).scalar_one()
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(0, min(page, pages - 1))
     rows = (
         await session.execute(
-            select(Reciter)
+            select(Reciter.name_ar, func.count(Reciter.id), func.min(Reciter.id))
             .where(Reciter.is_active.is_(True))
-            .order_by(Reciter.sort_order, Reciter.id)
+            .group_by(Reciter.name_ar)
+            .order_by(func.min(Reciter.sort_order), func.min(Reciter.id))
             .offset(page * PAGE_SIZE)
             .limit(PAGE_SIZE)
         )
-    ).scalars().all()
-    return list(rows), pages
+    ).all()
+    return rows, pages
 
 
 @router.callback_query(F.data == "m:quran")
 async def quran_home(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     await callback.answer()
     await record_event(session, db_user.id, "section_open", "quran")
-    reciters, pages = await _reciters_page(session, 0)
     kb = InlineKeyboardBuilder()
     kb.button(text="🎙️ المنشاوي", callback_data="q:minshawi")
     kb.button(text="🎙️ محمود خليل الحصري", callback_data="q:husary")
@@ -135,7 +142,9 @@ async def quran_home(callback: CallbackQuery, session: AsyncSession, db_user) ->
         "مكتبة صوتية منظمة لأشهر القراء. اختر قارئًا لتصفح سوره، "
         "أو ابحث عن قارئ أو سورة بالاسم.\n\n"
         "عدد القراء المتاحين حاليًا: <b>{count}</b>".format(
-            count=(await session.execute(select(func.count(Reciter.id)).where(Reciter.is_active.is_(True)))).scalar_one()
+            count=(await session.execute(
+                select(func.count(func.distinct(Reciter.name_ar))).where(Reciter.is_active.is_(True))
+            )).scalar_one()
         )
     )
     await _safe_edit_text(callback.message, text, kb.as_markup())
@@ -279,13 +288,14 @@ async def quran_utmani(callback: CallbackQuery, session: AsyncSession, db_user) 
 async def quran_reciters(callback: CallbackQuery, session: AsyncSession) -> None:
     await callback.answer()
     page = int(callback.data.split(":")[2])
-    reciters, pages = await _reciters_page(session, page)
-    if not reciters:
+    groups, pages = await _reciter_groups_page(session, page)
+    if not groups:
         await callback.message.edit_text("لا يوجد قراء مضافون بعد.", reply_markup=back_home("m:quran"))
         return
     kb = InlineKeyboardBuilder()
-    for r in reciters:
-        kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:reciter:{r.id}:{page}")
+    for name_ar, copies, first_id in groups:
+        label = f"🎙️ {name_ar}" + (f" ({copies})" if copies > 1 else "")
+        kb.button(text=label, callback_data=f"q:rgrp:{first_id}")
     kb.adjust(1)
     kb.row(*nav_kb("m:quran"))
     # أزرار الصفحات
@@ -302,14 +312,48 @@ async def quran_reciters(callback: CallbackQuery, session: AsyncSession) -> None
     )
 
 
-@router.callback_query(F.data.startswith("q:reciter:"))
-async def quran_reciter_detail(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
-    await callback.answer()
-    _, _, rid, list_page = callback.data.split(":")
-    reciter = await session.get(Reciter, int(rid))
-    if reciter is None or not reciter.is_active:
+@router.callback_query(F.data.startswith("q:rgrp:"))
+async def quran_reciter_group(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    """قارئ واحد بعدة نسخ: نعرض نسخه، وإن كانت نسخة واحدة نفتحها مباشرة."""
+    anchor = await session.get(Reciter, int(callback.data.split(":")[2]))
+    if anchor is None or not anchor.is_active:
         await callback.answer("القارئ غير متاح.", show_alert=True)
         return
+    rows = (
+        await session.execute(
+            select(Reciter)
+            .where(Reciter.is_active.is_(True), Reciter.name_ar == anchor.name_ar)
+            .order_by(Reciter.sort_order, Reciter.id)
+        )
+    ).scalars().all()
+    if not rows:
+        await callback.answer("القارئ غير متاح.", show_alert=True)
+        return
+    await callback.answer()
+    if len(rows) == 1:
+        await _reciter_detail(callback, session, db_user, rows[0], 0)
+        return
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        kb.button(text=f"🎙️ {r.riwaya or _style_label(r)}", callback_data=f"q:reciter:{r.id}:0")
+    kb.adjust(1)
+    kb.row(InlineKeyboardButton(text="🔙 قائمة القراء", callback_data="q:reciters:0"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    await _safe_edit_text(
+        callback.message,
+        f"🎙️ <b>{html.escape(anchor.name_ar)}</b>\n\n"
+        f"النسخ المتاحة ({len(rows)}): اختر النسخة التي تريد الاستماع إليها.",
+        kb.as_markup(),
+    )
+
+
+async def _reciter_detail(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    db_user,
+    reciter: Reciter,
+    list_page: str | int,
+) -> None:
     fav = (
         await session.execute(
             select(Favorite).where(
@@ -320,17 +364,19 @@ async def quran_reciter_detail(callback: CallbackQuery, session: AsyncSession, d
         )
     ).scalar_one_or_none()
     style = _style_label(reciter)
-    text = (
-        f"🎙️ <b>{html.escape(reciter.name_ar)}</b>\n"
-        f"{html.escape(reciter.name_en)}\n\n"
-        f"• الرواية: {html.escape(reciter.riwaya)}\n"
-        f"• الأداء: {style}\n"
-        f"• عدد السور المتاحة: {surah_count(reciter.slug)} سورة كاملة\n"
-        if surah_count(reciter.slug) == 114
-        else f"• عدد السور المتاحة: {surah_count(reciter.slug)} سورة\n"
-    )
+    count = surah_count(reciter.slug)
+    lines = [f"🎙️ <b>{html.escape(reciter.name_ar)}</b>"]
+    if reciter.name_en:
+        lines.append(html.escape(reciter.name_en))
+    lines += [
+        "",
+        f"• الرواية: {html.escape(reciter.riwaya)}",
+        f"• الأداء: {style}",
+        f"• عدد السور المتاحة: {count} سورة" + (" كاملة" if count == 114 else ""),
+    ]
     if reciter.bio:
-        text += f"\n{html.escape(reciter.bio)}"
+        lines += ["", html.escape(reciter.bio)]
+    text = "\n".join(lines)
     kb = InlineKeyboardBuilder()
     kb.button(text="📜 سور القارئ", callback_data=f"q:surahs:{reciter.id}:0")
     kb.button(
@@ -341,6 +387,17 @@ async def quran_reciter_detail(callback: CallbackQuery, session: AsyncSession, d
     kb.row(InlineKeyboardButton(text="🔙 رجوع", callback_data=f"q:reciters:{list_page}"),
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
     await callback.message.edit_text(text, reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("q:reciter:"))
+async def quran_reciter_detail(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    _, _, rid, list_page = callback.data.split(":")
+    reciter = await session.get(Reciter, int(rid))
+    if reciter is None or not reciter.is_active:
+        await callback.answer("القارئ غير متاح.", show_alert=True)
+        return
+    await _reciter_detail(callback, session, db_user, reciter, list_page)
 
 
 @router.callback_query(F.data.startswith("q:favrec:"))
