@@ -651,3 +651,71 @@ async def test_owner_ad_panel_and_add_flow(dp, bot, session_factory):
     async with session_factory() as s:
         ad = (await s.execute(select(Ad))).scalars().first()
         assert ad is not None and ad.is_active and ad.text.startswith("مكتبة النور")
+
+
+async def test_research_section_shows_points_and_invite_link(dp, bot, session_factory):
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=71))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "m:research", update_id=72))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    text = edits[-1].text
+    assert "نقاطك" in text and "أول ملف مجاني" in text
+    assert "start=ref_8001" in text
+
+
+async def test_research_deep_link_credits_the_inviter_once(dp, bot, session_factory):
+    from sqlalchemy import func, select
+    from bot.database.models import PointsEntry, User
+    async with session_factory() as s:
+        s.add(User(id=8009, first_name="الداعي"))
+        await s.commit()
+    await dp.feed_update(bot, _message_update(8010, "/start ref_8009", update_id=73))
+    await dp.feed_update(bot, _message_update(8010, "/start ref_8009", update_id=74))
+    async with session_factory() as s:
+        count = (
+            await s.execute(
+                select(func.count(PointsEntry.id)).where(
+                    PointsEntry.user_id == 8009, PointsEntry.reason == "referral"
+                )
+            )
+        ).scalar_one()
+        deltas = (
+            await s.execute(select(PointsEntry.delta).where(PointsEntry.user_id == 8009))
+        ).scalars().all()
+    assert count == 1 and list(deltas) == [10]
+
+
+async def test_research_generation_sends_a_docx(dp, bot, session_factory, monkeypatch):
+    from aiogram.methods import SendDocument
+
+    from bot.services import research_service
+
+    async def fake_generate(topic, subject, pages):
+        return research_service.normalize(
+            {
+                "title": "أثر الطاقة المتجددة في مصر",
+                "intro": "مقدمة.",
+                "sections": [{"heading": "الطاقة الشمسية", "body": "نص."}],
+                "conclusion": "خاتمة.",
+                "sources": [{"title": "كتاب العلوم", "publisher": "الوزارة", "url": ""}],
+            },
+            topic,
+        )
+
+    monkeypatch.setattr(research_service, "generate_content", fake_generate)
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=75))
+    await dp.feed_update(bot, _callback_update(8001, "res:new", update_id=76))
+    await dp.feed_update(bot, _message_update(8001, "أثر الطاقة المتجددة في مصر", update_id=77))
+    await dp.feed_update(bot, _message_update(8001, "العلوم", update_id=78))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8001, "5", update_id=79))
+    docs = [c for c in bot.session.calls if isinstance(c, SendDocument)]
+    assert docs, "لم يُرسل أي ملف"
+    from sqlalchemy import select
+    from bot.database.models import ResearchDoc
+    async with session_factory() as s:
+        row = (
+            await s.execute(select(ResearchDoc).where(ResearchDoc.user_id == 8001))
+        ).scalars().first()
+        assert row is not None and row.status == "ok" and row.cost == 0

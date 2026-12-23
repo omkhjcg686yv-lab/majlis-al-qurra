@@ -17,6 +17,7 @@ SECTIONS: list[tuple[str, str, str]] = [
     ("prayer", "🕌 مواقيت الصلاة", "m:prayer"),
     ("tasbih", "📿 المسبحة الإلكترونية", "m:tasbih"),
     ("library", "🎓 المكتبة الإسلامية", "m:library"),
+    ("research", "📝 ملف بحث بالنقاط", "m:research"),
     ("community", "👥 مجتمع القراء", "m:community"),
     ("favorites", "❤️ المفضلة", "m:favorites"),
     ("more", "✨ المزيد", "m:more"),

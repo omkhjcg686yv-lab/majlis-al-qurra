@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.common import main_menu
-from bot.services import ads_service
+from bot.services import ads_service, points_service
 from bot.services.stats_service import record_event
 
 router = Router(name="start")
@@ -49,6 +49,21 @@ def _name(message_or_user) -> str:
 async def cmd_start(message: Message, session: AsyncSession, db_user, state) -> None:
     await state.clear()
     await record_event(session, db_user.id, "start")
+    payload = ""
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        payload = parts[1].strip()
+    if payload.startswith("ref_"):
+        try:
+            inviter_id = int(payload[4:])
+        except ValueError:
+            inviter_id = 0
+        if inviter_id:
+            credited = await points_service.credit_referral(session, inviter_id, db_user)
+            if credited:
+                await message.answer(
+                    "🎁 دخلت من رابط صديق، فشكرًا له. أول ملف بحث لك مجاني."
+                )
     text = WELCOME_TEXT.format(name=_name(message.from_user))
     if BOT_LOGO.exists():
         try:
@@ -60,6 +75,12 @@ async def cmd_start(message: Message, session: AsyncSession, db_user, state) -> 
             pass
     text, markup = await menu_view(session, db_user)
     await message.answer(text, reply_markup=markup)
+
+
+@router.message(CommandStart(deep_link=True))
+async def cmd_start_ref(message: Message, session: AsyncSession, db_user, state) -> None:
+    "/start مع رابط دعوة: ref_<user_id>"
+    await cmd_start(message, session, db_user, state)
 
 
 @router.message(Command("menu"))

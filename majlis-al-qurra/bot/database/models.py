@@ -66,6 +66,7 @@ class User(Base):
     last_sent_night: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     # آخر موضع قراءة/استماع
+    referred_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_page: Mapped[int] = mapped_column(Integer, default=1)
     last_surah: Mapped[int] = mapped_column(Integer, default=1)
 
@@ -402,6 +403,40 @@ class AdEvent(Base):
     ad_id: Mapped[int] = mapped_column(Integer, index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     kind: Mapped[str] = mapped_column(String(12), default="impression")  # impression / click
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
+class PointsEntry(Base):
+    """حركة نقاط واحدة: الرصيد مجموع الحركات، فكل رقم قابل للتفسير."""
+
+    __tablename__ = "points_entries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    delta: Mapped[int] = mapped_column(Integer, default=0)
+    reason: Mapped[str] = mapped_column(String(30), default="adjust")
+    # file / referral / refund / first_file_free / adjust
+    ref_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    note: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
+class ResearchDoc(Base):
+    """ملف بحث وُلّد لطالب: منه تُحسب الحدود اليومية وإحصاءات المالك."""
+
+    __tablename__ = "research_docs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    topic: Mapped[str] = mapped_column(String(200))
+    subject: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    pages: Mapped[int] = mapped_column(Integer, default=5)
+    cost: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(12), default="ok")  # ok / failed
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, index=True
     )

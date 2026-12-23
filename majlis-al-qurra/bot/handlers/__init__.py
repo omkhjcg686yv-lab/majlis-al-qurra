@@ -17,6 +17,7 @@ from bot.handlers import (
     prayer,
     quran,
     radio,
+    research,
     start,
     tasbih,
 )
@@ -37,6 +38,7 @@ def build_root_router() -> Router:
     root.include_router(prayer.router)
     root.include_router(tasbih.router)
     root.include_router(library.router)
+    root.include_router(research.router)
     root.include_router(community.router)
     root.include_router(favorites.router)
     root.include_router(extras.router)

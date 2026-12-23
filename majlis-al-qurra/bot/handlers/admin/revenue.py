@@ -91,6 +91,7 @@ async def admin_revenue(callback: CallbackQuery, session: AsyncSession) -> None:
     kb.button(text="➕ تسجيل إيراد/تبرع", callback_data="adm:revenue:add")
     kb.button(text="⛔ تعطيل الإعلانات" if ads_on else "✅ تفعيل الإعلانات", callback_data="adm:revenue:ads")
     kb.button(text="📣 إدارة الإعلانات", callback_data="adm:ads:list")
+    kb.button(text="📝 ملفات البحث والنقاط", callback_data="adm:research")
     kb.adjust(2)
     kb.row(InlineKeyboardButton(text="🔙 لوحة المالك", callback_data="adm:home"),
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
@@ -381,3 +382,53 @@ async def admin_ads_delete(callback: CallbackQuery, session: AsyncSession) -> No
     )
     await callback.answer("حُذف.")
     await admin_ads_list(callback, session)
+
+
+@router.callback_query(F.data == "adm:research")
+async def admin_research_stats(callback: CallbackQuery, session: AsyncSession) -> None:
+    """شاشة واحدة: المستخدمون، الملفات، النقاط القائمة، وأكثر الداعين."""
+    if not await guard(callback, session, "revenue.view"):
+        return
+    await callback.answer()
+    from bot.database.models import ResearchDoc, User
+    from bot.services import points_service
+
+    users = (await session.execute(select(func.count(User.id)))).scalar_one()
+    docs = (
+        await session.execute(
+            select(func.count(ResearchDoc.id)).where(ResearchDoc.status == "ok")
+        )
+    ).scalar_one()
+    failed = (
+        await session.execute(
+            select(func.count(ResearchDoc.id)).where(ResearchDoc.status == "failed")
+        )
+    ).scalar_one()
+    outstanding = await points_service.outstanding(session)
+    cfg = await points_service.settings(session)
+    top = await points_service.top_inviters(session, 5)
+    lines = [
+        "📝 <b>ملفات البحث والنقاط</b>",
+        f"المستخدمون: {users}",
+        f"ملفات وُلّدت: {docs} • محاولات فاشلة: {failed}",
+        f"النقاط القائمة (أرصدة المستخدمين): {outstanding}",
+        f"الإعدادات: الملف {cfg['file_cost']} نقطة • الدعوة {cfg['referral_reward']} "
+        f"• الحد اليومي {cfg['daily_limit']}",
+        "",
+    ]
+    if top:
+        lines.append("<b>أكثر الداعين</b>")
+        for uid, count in top:
+            user = await session.get(User, uid)
+            name = (user.first_name if user else None) or str(uid)
+            lines.append(f"• {html.escape(name)} — {count} دعوة")
+    else:
+        lines.append("لا دعوات بعد.")
+    lines += [
+        "",
+        "ℹ️ كل نقطة مسجّلة في دفتر حركات (سبب ووقت)، فالرصيد قابل للتفسير.",
+    ]
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🔙 الإيرادات", callback_data="adm:revenue"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
