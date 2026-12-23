@@ -163,3 +163,118 @@ async def test_periodic_kind_rotation_and_fallback(session, user, monkeypatch):
     assert inspirations.current_slot(datetime(2026, 12, 22, 7, 59)) is None
     assert inspirations.current_slot(datetime(2026, 12, 22, 22, 0)) is None
     assert inspirations.current_slot(datetime(2026, 12, 22, 21, 59)) == ("2026-12-22:20", 20)
+
+
+# ── كابح التكرار: رسالة واحدة فقط مهما تكرر الفحص ──
+async def test_periodic_sends_once_per_slot_under_many_ticks(session, user, monkeypatch):
+    """الفحص كل 60 ثانية لا يعني رسالة كل 60 ثانية."""
+    from bot.scheduler import inspirations
+    from bot.services import quran_service
+
+    async def fake_ayah(surah_no, ayah_no):
+        return {"key": f"{surah_no}:{ayah_no}", "text": "نص آية تجريبي"}
+
+    monkeypatch.setattr(quran_service, "get_ayah", fake_ayah)
+    bot = FakeBot()
+    user.timezone = "Asia/Riyadh"
+    await session.commit()
+
+    now_utc = datetime(2026, 12, 22, 5, 0, tzinfo=timezone.utc)  # 08:00 الرياض
+    for _ in range(30):
+        await inspirations.check_user(bot, session, user, now_utc)
+    assert len(bot.sent) == 1
+    assert user.settings_json.get("periodic_last_sent_utc") == now_utc.isoformat()
+
+
+async def test_periodic_floor_blocks_second_message_when_marker_is_lost(session, user, monkeypatch):
+    """لو ضاع مؤشر الفترة (إعادة تشغيل/قاعدة جديدة) لا تُرسل رسالة ثانية قبل 4 ساعات."""
+    from bot.scheduler import inspirations
+    from bot.services import quran_service
+
+    async def fake_ayah(surah_no, ayah_no):
+        return {"key": f"{surah_no}:{ayah_no}", "text": "نص آية تجريبي"}
+
+    monkeypatch.setattr(quran_service, "get_ayah", fake_ayah)
+    bot = FakeBot()
+    user.timezone = "Asia/Riyadh"
+    await session.commit()
+
+    first = datetime(2026, 12, 22, 5, 0, tzinfo=timezone.utc)  # 08:00
+    await inspirations.check_user(bot, session, user, first)
+    assert len(bot.sent) == 1
+
+    # ضياع المؤشر فقط، مع بقاء وقت آخر إرسال
+    user.settings_json = {"periodic_last_sent_utc": user.settings_json["periodic_last_sent_utc"]}
+    await session.commit()
+    for _ in range(10):
+        await inspirations.check_user(
+            bot, session, user, datetime(2026, 12, 22, 6, 0, tzinfo=timezone.utc)  # 09:00
+        )
+    assert len(bot.sent) == 1, "لا رسالة ثانية داخل نافذة الأربع ساعات"
+
+    await inspirations.check_user(
+        bot, session, user, datetime(2026, 12, 22, 9, 5, tzinfo=timezone.utc)  # 12:05
+    )
+    assert len(bot.sent) == 2
+
+
+async def test_morning_adhkar_sent_once_when_prayer_timings_fail(session, user, monkeypatch):
+    """عطل مواقيت الصلاة كان يُفقد مؤشر الصباح فتُعاد الرسالة كل دقيقة."""
+    from bot.services import prayer_service
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("timings API blew up")
+
+    monkeypatch.setattr(prayer_service, "fetch_timings", boom)
+    bot = FakeBot()
+    user.timezone = "Asia/Riyadh"
+    user.notif_prayer = True
+    await session.commit()
+
+    now_utc = datetime(2026, 12, 22, 4, 30, tzinfo=timezone.utc)  # 07:30
+    for _ in range(10):
+        await check_user(bot, session, user, now_utc)
+
+    morning = [t for _, t in bot.sent if "أذكار الصباح" in t]
+    assert len(morning) == 1
+    assert user.last_sent_morning is not None
+
+
+async def test_morning_adhkar_not_repeated_after_restart(session_factory, user):
+    """إعادة تشغيل البوت لا تُعيد أذكار الصباح."""
+    bot = FakeBot()
+    async with session_factory() as s:
+        u = await s.get(User, user.id)
+        u.timezone = "Asia/Riyadh"
+        u.notif_morning = True
+        await s.commit()
+
+    now_utc = datetime(2026, 12, 22, 4, 30, tzinfo=timezone.utc)
+    async with session_factory() as s:
+        u = await s.get(User, user.id)
+        await check_user(bot, s, u, now_utc)
+    assert len(bot.sent) == 1
+
+    async with session_factory() as s:
+        u = await s.get(User, user.id)
+        await check_user(bot, s, u, now_utc)
+    assert len(bot.sent) == 1
+
+
+async def test_invalid_timezone_does_not_break_notifications(session, user, monkeypatch):
+    """توقيت محفوظ غير صالح لا يمنع الرسالة ولا يكررها."""
+    from bot.services import prayer_service
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(prayer_service, "fetch_timings", boom)
+    bot = FakeBot()
+    user.timezone = "Not/AZone"
+    user.notif_prayer = True
+    await session.commit()
+
+    now_utc = datetime(2026, 12, 22, 4, 30, tzinfo=timezone.utc)
+    for _ in range(5):
+        await check_user(bot, session, user, now_utc)
+    assert len([t for _, t in bot.sent if "أذكار الصباح" in t]) == 1

@@ -5,7 +5,7 @@ import asyncio
 import html
 import logging
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot
@@ -28,6 +28,22 @@ SLOT_HOURS = (8, 12, 16, 20)
 QUIET_START_HOUR = 22
 QUIET_END_HOUR = 8
 KINDS = ("ayah", "dua", "dhikr", "hadith")
+
+# كابح التكرار: لا تُرسل رسالة دورية ثانية قبل انقضاء هذه المدة، حتى لو ضاع
+# مؤشر الفترة (إعادة تشغيل، قاعدة بيانات جديدة، تعارض كتابة). الفترات المعلنة
+# 8/12/16/20 تفصلها 4 ساعات بالضبط، فهذا الحد لا يقطع أي فترة مشروعة.
+PERIODIC_MIN_GAP = timedelta(hours=4)
+
+
+def _parse_utc(raw) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
 
 # آيات مختارة مشهورة (سورة، آية)
 AYAH_REFS: list[tuple[int, int]] = [
@@ -169,17 +185,28 @@ async def check_user(bot: Bot, session: AsyncSession, user: User, now_utc: datet
     marker, hour = slot
     if settings.get("periodic_last_slot") == marker:
         return
+
+    # كابح صارم: مهما قررت الفترات، لا رسالة ثانية قبل 4 ساعات
+    last_sent = _parse_utc(settings.get("periodic_last_sent_utc"))
+    if last_sent is not None and (now_utc - last_sent) < PERIODIC_MIN_GAP:
+        # نستهلك الفترة بلا إرسال كي لا يُعاد الفحص كل دقيقة
+        settings["periodic_last_slot"] = marker
+        user.settings_json = dict(settings)
+        await session.commit()
+        return
+
     kind = kind_for_slot(local_now, hour)
     msg = await build_message(session, kind)
     if msg is None:
         return
     text, markup = msg
-    # نعلّم الفترة كمحاولة مُنجزة حتى لو فشل الإرسال (مثل حظر المستخدم للبوت)
-    # كي لا تتكرر المحاولة كل دقيقة طوال فترة الإرسال.
-    await _send_safe(bot, user.id, text, markup)
+    # نسجّل الفترة ووقت الإرسال ونحفظهما *قبل* الإرسال: انهيار أو إعادة تشغيل
+    # بعد الإرسال لا يسبب تكرارًا، وفشل الإرسال لا يعيد المحاولة كل دقيقة.
     settings["periodic_last_slot"] = marker
-    user.settings_json = settings
+    settings["periodic_last_sent_utc"] = now_utc.isoformat()
+    user.settings_json = dict(settings)
     await session.commit()
+    await _send_safe(bot, user.id, text, markup)
 
 
 async def run_inspirations_once(bot: Bot, session_factory) -> None:

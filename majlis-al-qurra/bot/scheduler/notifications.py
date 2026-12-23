@@ -67,6 +67,36 @@ def _parse_hhmm(raw: str | None) -> time | None:
         return None
 
 
+# ── كابح التكرار ──
+# أي تذكير من النوع نفسه لا يُعاد قبل انقضاء هذه المدة، حتى لو ضاع مؤشر اليوم
+# (إعادة تشغيل، قاعدة بيانات جديدة، استعلام فاشل). النوع الواحد مرة كل 6 ساعات
+# كافية لليومي، وتنبيهات الصلاة لا تفصلها أقل من 20 دقيقة.
+NOTIF_MIN_GAP = timedelta(hours=6)
+PRAYER_MIN_GAP = timedelta(minutes=20)
+
+
+def _last_mark(settings: dict, key: str) -> datetime | None:
+    raw = (settings.get("notif_last") or {}).get(key)
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _recently_sent(settings: dict, key: str, now_utc: datetime, gap: timedelta) -> bool:
+    last = _last_mark(settings, key)
+    return last is not None and (now_utc - last) < gap
+
+
+def _mark(settings: dict, key: str, now_utc: datetime) -> None:
+    log = dict(settings.get("notif_last") or {})
+    log[key] = now_utc.isoformat()
+    settings["notif_last"] = log
+
+
 async def _send_safe(bot: Bot, chat_id: int, text: str, reply_markup=None) -> bool:
     try:
         await bot.send_message(chat_id, text, reply_markup=reply_markup)
@@ -85,50 +115,83 @@ async def check_user(
     tz = _safe_tz(user.timezone)
     local_now = now_utc.astimezone(tz)
     local_date = local_now.date()
-    changed = False
+    settings = dict(user.settings_json or {})
+
+    async def claim(key: str, gap: timedelta) -> bool:
+        """يحجز الإرسال ويحفظه في القاعدة *قبل* الإرسال.
+
+        الحفظ الفوري هو نقطة الأمان: أي خطأ لاحق (استعلام مواقيت فاشل، شبكة،
+        انهيار) لن يُعيد الرسالة في الدقيقة التالية.
+        """
+        if _recently_sent(settings, key, now_utc, gap):
+            return False
+        _mark(settings, key, now_utc)
+        user.settings_json = dict(settings)
+        await session.commit()
+        return True
 
     if user.notifications_enabled:
-        if user.notif_morning and user.last_sent_morning != local_date and local_now.time() >= MORNING_TARGET:
-            if await _send_safe(bot, user.id, MORNING_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار")):
-                user.last_sent_morning = local_date
-                changed = True
-        if user.notif_evening and user.last_sent_evening != local_date and local_now.time() >= EVENING_TARGET:
-            if await _send_safe(bot, user.id, EVENING_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار")):
-                user.last_sent_evening = local_date
-                changed = True
+        if (
+            user.notif_morning
+            and user.last_sent_morning != local_date
+            and local_now.time() >= MORNING_TARGET
+            and await claim("morning", NOTIF_MIN_GAP)
+        ):
+            user.last_sent_morning = local_date
+            await session.commit()
+            await _send_safe(bot, user.id, MORNING_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار"))
+
+        if (
+            user.notif_evening
+            and user.last_sent_evening != local_date
+            and local_now.time() >= EVENING_TARGET
+            and await claim("evening", NOTIF_MIN_GAP)
+        ):
+            user.last_sent_evening = local_date
+            await session.commit()
+            await _send_safe(bot, user.id, EVENING_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار"))
+
         wird_time = _parse_hhmm(user.wird_reminder_time) or time(17, 0)
         if user.notif_wird and user.last_sent_wird != local_date and local_now.time() >= wird_time:
             wird = (
                 await session.execute(
                     select(DailyWird).where(DailyWird.user_id == user.id, DailyWird.day == local_date)
                 )
-            ).scalar_one_or_none()
+            ).scalars().first()
             done = wird.pages_done if wird else 0
             target = wird.pages_target if wird else user.wird_pages_target
             if done >= target:
                 user.last_sent_wird = local_date
-                changed = True
-            elif await _send_safe(
-                bot,
-                user.id,
-                f"📖 <b>تذكير الورد اليومي</b>\n\n"
-                f"أنجزت {done} من {target} صفحة اليوم.\n"
-                f"بقي {max(0, target - done)} صفحة — اجعل لنفسك وردًا من كتاب الله اليوم.",
-                _kb("ad:wird", "📿 وردي اليومي"),
-            ):
+                await session.commit()
+            elif await claim("wird", NOTIF_MIN_GAP):
                 user.last_sent_wird = local_date
-                changed = True
-        if user.notif_night and user.last_sent_night != local_date and local_now.time() >= NIGHT_TARGET:
-            if await _send_safe(bot, user.id, NIGHT_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار")):
-                user.last_sent_night = local_date
-                changed = True
+                await session.commit()
+                await _send_safe(
+                    bot,
+                    user.id,
+                    f"📖 <b>تذكير الورد اليومي</b>\n\n"
+                    f"أنجزت {done} من {target} صفحة اليوم.\n"
+                    f"بقي {max(0, target - done)} صفحة — اجعل لنفسك وردًا من كتاب الله اليوم.",
+                    _kb("ad:wird", "📿 وردي اليومي"),
+                )
+
+        if (
+            user.notif_night
+            and user.last_sent_night != local_date
+            and local_now.time() >= NIGHT_TARGET
+            and await claim("night", NOTIF_MIN_GAP)
+        ):
+            user.last_sent_night = local_date
+            await session.commit()
+            await _send_safe(bot, user.id, NIGHT_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار"))
 
     if user.notif_prayer:
-        settings = dict(user.settings_json or {})
-        notified_key = settings.get("last_prayer_notified", "")
         try:
-            data = await prayer_service.fetch_timings(user.city, user.country, user.calc_method, user.timezone)
-        except HttpError:
+            data = await prayer_service.fetch_timings(
+                user.city, user.country, user.calc_method, tz.key
+            )
+        except Exception as exc:  # noqa: BLE001 - أي فشل في المواقيت لا يعطّل بقية الإشعارات
+            logger.warning("Prayer timings unavailable for user %s: %s", user.id, exc)
             data = None
         if data:
             timings = data.get("timings") or {}
@@ -138,28 +201,25 @@ async def check_user(
                     continue
                 try:
                     hh, mm = map(int, raw.split(":")[:2])
-                except ValueError:
+                except (ValueError, AttributeError):
                     continue
                 prayer_dt = local_now.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 marker = f"{local_date.isoformat()}:{key}"
-                if notified_key == marker:
+                if settings.get("last_prayer_notified") == marker:
                     continue
                 delta = (local_now - prayer_dt).total_seconds()
-                if 0 <= delta < 300:
+                if 0 <= delta < 300 and await claim(f"prayer:{key}", PRAYER_MIN_GAP):
+                    settings["last_prayer_notified"] = marker
+                    user.settings_json = dict(settings)
+                    await session.commit()
                     label = prayer_service.PRAYER_LABELS[key]
-                    if await _send_safe(
+                    await _send_safe(
                         bot,
                         user.id,
                         f"🕌 <b>حان وقت صلاة {label}</b>\n\nاللهم اجعلها صلاة مقبولة.",
                         _kb("m:prayer", "🕌 مواقيت الصلاة"),
-                    ):
-                        settings["last_prayer_notified"] = marker
-                        user.settings_json = settings
-                        changed = True
+                    )
                     break
-
-    if changed:
-        await session.commit()
 
 
 async def run_notifications_once(bot: Bot, session_factory) -> None:
