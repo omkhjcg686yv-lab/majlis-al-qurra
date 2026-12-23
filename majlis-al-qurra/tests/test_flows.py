@@ -430,3 +430,87 @@ async def test_radio_unknown_station_is_handled(dp, bot):
     await dp.feed_update(bot, _callback_update(8001, "rd:st:does-not-exist", update_id=95))
     answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
     assert answers and answers[-1].show_alert
+
+
+async def test_quran_reciter_list_groups_by_reciter(dp, bot, session_factory):
+    """الفهرس الواسع: القائمة صف لكل قارئ، لا صف لكل نسخة."""
+    await _seed(session_factory)
+    from sqlalchemy import func, select
+    from bot.database.models import Reciter
+    async with session_factory() as s:
+        distinct_names = (
+            await s.execute(
+                select(func.count(func.distinct(Reciter.name_ar))).where(Reciter.is_active.is_(True))
+            )
+        ).scalar_one()
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:reciters:0"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    buttons = [b for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    groups = [b for b in buttons if b.callback_data and b.callback_data.startswith("q:rgrp:")]
+    assert len(groups) == 8
+    assert not [b for b in buttons if b.callback_data and b.callback_data.startswith("q:reciter:")]
+    assert [b.text for b in buttons if b.callback_data == "noop"][0] == f"1/{-(-distinct_names // 8)}"
+    last_page = -(-distinct_names // 8) - 1
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:reciters:{last_page}"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and edits[-1].text
+
+
+async def test_quran_reciter_group_opens_copies(dp, bot, session_factory):
+    await _seed(session_factory)
+    from sqlalchemy import func, select
+    from bot.database.models import Reciter
+    async with session_factory() as s:
+        rows = (
+            await s.execute(
+                select(Reciter.name_ar, func.count(Reciter.id))
+                .where(Reciter.is_active.is_(True))
+                .group_by(Reciter.name_ar)
+                .order_by(func.count(Reciter.id).desc(), Reciter.name_ar)
+            )
+        ).all()
+        multi_name, multi_count = rows[0]
+        single_name = rows[-1][0]
+        anchor_multi = (
+            await s.execute(select(Reciter.id).where(Reciter.name_ar == multi_name).order_by(Reciter.id))
+        ).scalars().first()
+        anchor_single = (
+            await s.execute(select(Reciter.id).where(Reciter.name_ar == single_name).order_by(Reciter.id))
+        ).scalars().first()
+    assert multi_count > 1
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:rgrp:{anchor_multi}"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "النسخ المتاحة" in edits[-1].text
+    copies = {
+        b.callback_data
+        for row in edits[-1].reply_markup.inline_keyboard
+        for b in row
+        if b.callback_data and b.callback_data.startswith("q:reciter:")
+    }
+    assert len(copies) == multi_count
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:rgrp:{anchor_single}"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "الرواية" in edits[-1].text and "عدد السور المتاحة" in edits[-1].text
+
+
+async def test_quran_partial_reciter_detail_keeps_its_text(dp, bot, session_factory):
+    """قارئ بسور جزئية يعرض اسمه وروايته وعدده، لا سطر العدد وحده."""
+    await _seed(session_factory)
+    from sqlalchemy import select
+    from bot.content.seed_reciters_catalog import CATALOG_PARTIAL_SURAHS
+    from bot.database.models import Reciter
+    slug = next(iter(CATALOG_PARTIAL_SURAHS))
+    async with session_factory() as s:
+        reciter = (await s.execute(select(Reciter).where(Reciter.slug == slug))).scalar_one()
+        rid, name_ar = reciter.id, reciter.name_ar
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:reciter:{rid}:0"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    text = edits[-1].text
+    assert name_ar in text and "الرواية" in text and "عدد السور المتاحة" in text
