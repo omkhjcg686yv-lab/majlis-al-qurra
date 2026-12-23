@@ -14,8 +14,8 @@ from bot.database.models import PointsEntry, ResearchDoc, User
 
 # القيم الافتراضية، ويمكن للمالك تغييرها من AppSetting["research"]
 DEFAULTS = {
-    "file_cost": 20,
-    "referral_reward": 10,
+    "file_cost": 60,
+    "referral_reward": 30,
     "daily_limit": 3,
     "max_topic": 160,
     "default_pages": 5,
@@ -89,15 +89,6 @@ async def docs_today(session: AsyncSession, user_id: int) -> int:
             )
         ).scalar_one()
     )
-
-
-async def is_first_file(session: AsyncSession, user_id: int) -> bool:
-    count = (
-        await session.execute(
-            select(func.count(ResearchDoc.id)).where(ResearchDoc.user_id == user_id)
-        )
-    ).scalar_one()
-    return int(count) == 0
 
 
 async def referral_count(session: AsyncSession, user_id: int) -> int:

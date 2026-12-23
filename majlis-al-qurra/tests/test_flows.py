@@ -660,7 +660,7 @@ async def test_research_section_shows_points_and_invite_link(dp, bot, session_fa
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     assert edits
     text = edits[-1].text
-    assert "نقاطك" in text and "أول ملف مجاني" in text
+    assert "نقاطك" in text and "تكلفة الملف: 60" in text
     assert "start=ref_8001" in text
 
 
@@ -683,27 +683,30 @@ async def test_research_deep_link_credits_the_inviter_once(dp, bot, session_fact
         deltas = (
             await s.execute(select(PointsEntry.delta).where(PointsEntry.user_id == 8009))
         ).scalars().all()
-    assert count == 1 and list(deltas) == [10]
+    assert count == 1 and list(deltas) == [30]
 
 
 async def test_research_generation_sends_a_docx(dp, bot, session_factory, monkeypatch):
     from aiogram.methods import SendDocument
 
+    from bot.database.models import PointsEntry
     from bot.services import research_service
 
-    async def fake_generate(topic, subject, pages):
-        return research_service.normalize(
-            {
-                "title": "أثر الطاقة المتجددة في مصر",
-                "intro": "مقدمة.",
-                "sections": [{"heading": "الطاقة الشمسية", "body": "نص."}],
-                "conclusion": "خاتمة.",
-                "sources": [{"title": "كتاب العلوم", "publisher": "الوزارة", "url": ""}],
-            },
-            topic,
-        )
+    async with session_factory() as s:
+        s.add(PointsEntry(user_id=8001, delta=120, reason="grant", note="رصيد اختبار"))
+        await s.commit()
 
-    monkeypatch.setattr(research_service, "generate_content", fake_generate)
+    async def fake_generate(topic, subject, pages, on_progress=None):
+        return {
+            "title": "أثر الطاقة المتجددة في مصر",
+            "intro": "مقدمة.",
+            "sections": [{"heading": "الطاقة الشمسية", "body": "نص."}],
+            "conclusion": "خاتمة.",
+            "sources": [{"title": "كتاب العلوم", "publisher": "الوزارة", "url": ""}],
+            "pages": pages,
+        }
+
+    monkeypatch.setattr(research_service, "generate", fake_generate)
     await dp.feed_update(bot, _message_update(8001, "/start", update_id=75))
     await dp.feed_update(bot, _callback_update(8001, "res:new", update_id=76))
     await dp.feed_update(bot, _message_update(8001, "أثر الطاقة المتجددة في مصر", update_id=77))
@@ -718,4 +721,28 @@ async def test_research_generation_sends_a_docx(dp, bot, session_factory, monkey
         row = (
             await s.execute(select(ResearchDoc).where(ResearchDoc.user_id == 8001))
         ).scalars().first()
-        assert row is not None and row.status == "ok" and row.cost == 0
+        assert row is not None and row.status == "ok" and row.cost == 60
+
+
+async def test_owner_can_grant_points_to_a_user(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import PointsEntry, User
+    async with session_factory() as s:
+        s.add(User(id=8020, first_name="طالب", username="student20"))
+        await s.commit()
+    await dp.feed_update(bot, _message_update(7001, "/start", update_id=81))
+    await dp.feed_update(bot, _callback_update(7001, "adm:points", update_id=82))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "@student20", update_id=83))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert any("رصيده الآن" in (m.text or "") for m in sends)
+    await dp.feed_update(bot, _message_update(7001, "150", update_id=84))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "مكافأة حفظ", update_id=85))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert any("مُنح 150" in (m.text or "") for m in sends)
+    async with session_factory() as s:
+        entry = (
+            await s.execute(select(PointsEntry).where(PointsEntry.user_id == 8020))
+        ).scalars().first()
+        assert entry is not None and entry.reason == "grant" and entry.delta == 150

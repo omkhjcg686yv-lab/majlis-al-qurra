@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+import time
 from pathlib import Path
 
 from aiogram import F, Router
@@ -56,8 +57,7 @@ async def _section_text(session: AsyncSession, user, link: str) -> str:
     cfg = await points_service.settings(session)
     balance = await points_service.balance(session, user.id)
     invited = await points_service.referral_count(session, user.id)
-    first = await points_service.is_first_file(session, user.id)
-    cost_line = "أول ملف مجاني 🎁" if first else f"تكلفة الملف: {cfg['file_cost']} نقطة"
+    cost_line = f"تكلفة الملف: {cfg['file_cost']} نقطة"
     return (
         f"<b>{TITLE}</b>\n\n"
         "اكتب موضوع البحث، وسأجهّز لك ملف Word منظمًا: صفحة عنوان، مقدمة، "
@@ -130,8 +130,7 @@ async def research_new(
     await callback.answer()
     cfg = await points_service.settings(session)
     balance = await points_service.balance(session, db_user.id)
-    first = await points_service.is_first_file(session, db_user.id)
-    if not first and balance < cfg["file_cost"]:
+    if balance < cfg["file_cost"]:
         await callback.answer(
             f"تحتاج {cfg['file_cost']} نقطة. شارك رابطك مع أصدقائك لتكسب نقاطًا.",
             show_alert=True,
@@ -175,7 +174,10 @@ async def research_subject(message: Message, state: FSMContext) -> None:
     subject = None if raw in {"-", "بدون", "تخطي"} else raw[:80]
     await state.update_data(subject=subject)
     await state.set_state(ResearchStates.pages)
-    await message.answer("3/3 — كم صفحة تريد؟ أرسل رقمًا من 2 إلى 15 (أو «-» لخمس صفحات).")
+    await message.answer(
+        "3/3 — كم صفحة تريد؟ من 1 إلى 25 (أو «-» لخمس صفحات).\n"
+        "كل صفحة محتوى حقيقي: تعريفات وأسباب وأمثلة وأرقام، لا حشو."
+    )
 
 
 @router.message(ResearchStates.pages, F.text)
@@ -191,7 +193,7 @@ async def research_pages(
         if not digits:
             await message.answer("أرسل عدد الصفحات كرقم، مثل 5.")
             return
-        pages = max(2, min(15, int(digits)))
+        pages = research_service.clamp_pages(int(digits))
     data = await state.get_data()
     await state.clear()
     topic = data.get("topic")
@@ -214,23 +216,37 @@ async def _generate(
     if daily >= cfg["daily_limit"]:
         await message.answer(f"وصلت الحد اليومي ({cfg['daily_limit']} ملفات). عد غدًا.")
         return
-    first = await points_service.is_first_file(session, db_user.id)
-    cost = 0 if first else cfg["file_cost"]
-    if cost and not await points_service.spend(session, db_user.id, cost, "file"):
+    cost = cfg["file_cost"]
+    if not await points_service.spend(session, db_user.id, cost, "file"):
         await message.answer(
             f"تحتاج {cost} نقطة. شارك رابطك من قسم ملفات البحث لتكسب نقاطًا."
         )
         return
-    if first:
-        await points_service.add(session, db_user.id, 0, "first_file_free", note=topic[:80])
     await session.flush()
 
     status = await message.answer(
-        f"⏳ جارٍ تجهيز «{html.escape(topic)}»… قد يأخذ نصف دقيقة."
+        f"⏳ جارٍ تجهيز «{html.escape(topic)}» ({pages} صفحات)… قد يأخذ دقائق."
     )
     path: Path | None = None
+    last_edit = [0.0]
+
+    async def on_progress(step: str, done: int, total: int) -> None:
+        now = time.monotonic()
+        if now - last_edit[0] < 8 and done < total:
+            return
+        last_edit[0] = now
+        try:
+            await status.edit_text(
+                f"⏳ جارٍ تجهيز «{html.escape(topic)}» ({pages} صفحات)\n"
+                f"المرحلة: {html.escape(step)} — {done}/{total}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     try:
-        data = await research_service.generate_content(topic, subject, pages)
+        data = await research_service.generate(
+            topic, subject, pages, on_progress=on_progress
+        )
         path = research_service.build_docx(
             data, student_name=db_user.first_name or "", subject=subject, pages=pages
         )
@@ -249,8 +265,7 @@ async def _generate(
             FSInputFile(str(path), filename=f"{data['title'][:40]}.docx"),
             caption=(
                 f"✅ <b>{html.escape(data['title'])}</b>\n"
-                f"• الصفحات: {pages} • التكلفة: "
-                f"{'مجاني (أول ملف)' if cost == 0 else f'{cost} نقطة'}\n"
+                f"• الصفحات: {pages} • التكلفة: {cost} نقطة\n"
                 "افتح الملف وعدّله كما تريد. راجع المصادر قبل التسليم."
             ),
         )

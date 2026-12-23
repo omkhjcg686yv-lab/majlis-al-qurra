@@ -12,8 +12,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.database.models import Ad, AppSetting, RevenueRecord
-from bot.services import ads_service
+from bot.database.models import Ad, AppSetting, RevenueRecord, User
+from bot.services import ads_service, points_service
 from bot.handlers.admin.common import guard
 from bot.security.audit import log_admin_action
 
@@ -34,6 +34,9 @@ class RevenueStates(StatesGroup):
     note = State()
     ad_text = State()
     ad_url = State()
+    grant_user = State()
+    grant_amount = State()
+    grant_reason = State()
 
 
 async def _ads_enabled(session: AsyncSession) -> bool:
@@ -92,6 +95,7 @@ async def admin_revenue(callback: CallbackQuery, session: AsyncSession) -> None:
     kb.button(text="⛔ تعطيل الإعلانات" if ads_on else "✅ تفعيل الإعلانات", callback_data="adm:revenue:ads")
     kb.button(text="📣 إدارة الإعلانات", callback_data="adm:ads:list")
     kb.button(text="📝 ملفات البحث والنقاط", callback_data="adm:research")
+    kb.button(text="🎁 منح نقاط", callback_data="adm:points")
     kb.adjust(2)
     kb.row(InlineKeyboardButton(text="🔙 لوحة المالك", callback_data="adm:home"),
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
@@ -432,3 +436,99 @@ async def admin_research_stats(callback: CallbackQuery, session: AsyncSession) -
     kb.row(InlineKeyboardButton(text="🔙 الإيرادات", callback_data="adm:revenue"),
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
     await callback.message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
+
+
+# ---------------------------------------------------------------------------
+# منح نقاط: المالك يحدد المستخدم والمقدار والسبب، وكل شيء في دفتر الحركات
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "adm:points")
+async def admin_points_start(
+    callback: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    await callback.answer()
+    await state.set_state(RevenueStates.grant_user)
+    await callback.message.edit_text(
+        "🎁 <b>منح نقاط</b>\n1/3 — أرسل معرّف المستخدم الرقمي أو @اسم_المستخدم.",
+        reply_markup=InlineKeyboardBuilder()
+        .row(InlineKeyboardButton(text="🔙 رجوع", callback_data="adm:revenue"))
+        .as_markup(),
+    )
+
+
+@router.message(RevenueStates.grant_user, F.text)
+async def admin_points_user(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
+    raw = message.text.strip().lstrip("@")
+    user = None
+    if raw.isdigit():
+        user = await session.get(User, int(raw))
+    if user is None and raw:
+        user = (
+            await session.execute(select(User).where(User.username == raw))
+        ).scalar_one_or_none()
+    if user is None:
+        await message.answer(
+            "لم أجد مستخدمًا بهذا المعرّف. أرسل رقم المعرّف أو @اسم_المستخدم."
+        )
+        return
+    balance = await points_service.balance(session, user.id)
+    name = user.first_name or str(user.id)
+    await state.update_data(grant_target=user.id, grant_name=name)
+    await state.set_state(RevenueStates.grant_amount)
+    await message.answer(
+        f"👤 {html.escape(name)} (id {user.id})\n"
+        f"رصيده الآن: <b>{balance}</b> نقطة.\n"
+        "2/3 — كم نقطة تمنحه؟ أرسل رقمًا."
+    )
+
+
+@router.message(RevenueStates.grant_amount, F.text)
+async def admin_points_amount(message: Message, state: FSMContext) -> None:
+    digits = "".join(ch for ch in message.text if ch.isdigit())
+    if not digits:
+        await message.answer("أرسل عدد النقاط كرقم، مثل 100.")
+        return
+    amount = int(digits)
+    if amount <= 0 or amount > 1_000_000:
+        await message.answer("المقدار غير منطقي. أرسل رقمًا بين 1 و1000000.")
+        return
+    await state.update_data(grant_amount=amount)
+    await state.set_state(RevenueStates.grant_reason)
+    await message.answer("3/3 — ما سبب المنح؟ (يُسجَّل في الدفتر، مثال: تعويض أو مكافأة)")
+
+
+@router.message(RevenueStates.grant_reason, F.text)
+async def admin_points_reason(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
+    data = await state.get_data()
+    await state.clear()
+    target = data.get("grant_target")
+    amount = int(data.get("grant_amount") or 0)
+    if not target or amount <= 0:
+        await message.answer("انتهت الجلسة. ابدأ من جديد من لوحة الإيرادات.")
+        return
+    reason = message.text.strip()[:80] or "منح من المالك"
+    await points_service.add(session, int(target), amount, "grant", note=reason)
+    await log_admin_action(
+        session,
+        message.from_user.id,
+        "points_grant",
+        target_id=int(target),
+        details={"amount": amount, "reason": reason},
+    )
+    balance = await points_service.balance(session, int(target))
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎁 منح آخر", callback_data="adm:points")
+    kb.button(text="🔙 الإيرادات", callback_data="adm:revenue")
+    kb.adjust(2)
+    await message.answer(
+        f"✅ مُنح {amount} نقطة إلى {html.escape(str(data.get('grant_name') or target))}.\n"
+        f"رصيده الآن: <b>{balance}</b> نقطة.\n"
+        f"السبب المسجّل: {html.escape(reason)}",
+        reply_markup=kb.as_markup(),
+    )
