@@ -338,3 +338,51 @@ async def test_owner_protected_from_admin_removal(dp, bot, session_factory):
     await dp.feed_update(bot, _callback_update(7001, "adm:admins:rm:7001"))
     answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
     assert any("محمي" in (a.text or "") for a in answers)
+
+
+async def test_concurrent_new_user_insert_recovers_existing_row(dp, bot, session_factory, monkeypatch):
+    """سباق إدراج مستخدم جديد: الصف يُنشأ بين قراءة الوسيط وإدراجه.
+
+    الوسيط يقرأ None (قراءة قديمة)، ثم يفشل الإدراج على المفتاح الأساسي.
+    المطلوب: يتراجع إلى نقطة الحفظ، يقرأ الصف الموجود، ويكمل التحديث بدل رفعه.
+    """
+    from sqlalchemy import select
+
+    from bot.database.models import User
+    import bot.middleware.app as app_mw
+
+    user_id = 9101
+    # التحديث المتزامن الآخر أنشأ الصف بالفعل
+    async with session_factory() as s:
+        s.add(User(id=user_id, username="racer", first_name="سابق", timezone="Asia/Riyadh"))
+        await s.commit()
+
+    def stale_first_read_factory():
+        def _factory():
+            session = session_factory()
+            real_get = session.get
+            state = {"first": True}
+
+            async def get(entity, ident, **kwargs):
+                if entity is User and state["first"]:
+                    state["first"] = False
+                    return None  # القراءة التي سبقت الإدراج الآخر
+                return await real_get(entity, ident, **kwargs)
+
+            session.get = get
+            return session
+
+        return _factory
+
+    monkeypatch.setattr(app_mw, "get_session_factory", stale_first_read_factory)
+
+    await dp.feed_update(bot, _message_update(user_id, "/start", update_id=77))
+
+    async with session_factory() as s:
+        rows = (await s.execute(select(User).where(User.id == user_id))).scalars().all()
+    assert len(rows) == 1
+    # الوسيط تابع بالصف الموجود وحدّثه ببيانات تيليجرام
+    assert rows[0].first_name == "أحمد"
+    assert rows[0].username == "ahmed"
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    assert sends, "التحديث يجب أن يصل إلى المعالج بعد استرداد الصف"
