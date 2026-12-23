@@ -3,6 +3,7 @@ from aiogram import Router
 
 from bot.handlers import (
     account,
+    ads,
     adhkar,
     assistant,
     community,
@@ -25,6 +26,7 @@ from bot.handlers.admin import build_admin_router
 def build_root_router() -> Router:
     root = Router(name="root")
     root.include_router(start.router)
+    root.include_router(ads.router)
     root.include_router(account.router)
     root.include_router(quran.router)
     root.include_router(mushaf.router)

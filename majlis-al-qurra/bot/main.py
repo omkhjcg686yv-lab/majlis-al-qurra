@@ -55,6 +55,10 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     async with session_factory() as session:
         counts = await seed_all(session)
     logger.info("Seed completed: %s", counts)
+    from bot.services import ads_service
+
+    await ads_service.ensure_default(session)
+    await session.commit()
     from bot.services import actions_service
 
     if actions_service.ffmpeg_ready():

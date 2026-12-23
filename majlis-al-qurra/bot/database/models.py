@@ -377,6 +377,36 @@ class RevenueRecord(Base):
     created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
+class Ad(Base):
+    """سطر رعاية واحد يظهر أسفل القائمة الرئيسية فقط، وليس داخل أي محتوى ديني."""
+
+    __tablename__ = "ads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    text: Mapped[str] = mapped_column(String(200))
+    url: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    impressions: Mapped[int] = mapped_column(Integer, default=0)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    last_shown_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class AdEvent(Base):
+    """ظهور أو نقرة واحدة: منه تُحسب الأرقام ويُضبط حد التكرار لكل مستخدم."""
+
+    __tablename__ = "ad_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ad_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    kind: Mapped[str] = mapped_column(String(12), default="impression")  # impression / click
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
 class AppSetting(Base):
     __tablename__ = "app_settings"
 

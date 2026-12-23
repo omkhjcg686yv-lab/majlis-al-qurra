@@ -9,6 +9,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.keyboards.common import main_menu
+from bot.services import ads_service
 from bot.services.stats_service import record_event
 
 router = Router(name="start")
@@ -23,6 +24,20 @@ WELCOME_TEXT = (
     "📖 القرآن الكريم • 📚 المصحف • 📻 الإذاعة • 🌙 الأذكار • 📜 الحديث • 🕋 الحرم المكي\n"
     "🤖 المساعد الذكي • 🕌 مواقيت الصلاة • 📿 المسبحة • 🎓 المكتبة • 👥 المجتمع"
 )
+
+
+async def menu_view(session: AsyncSession, db_user):
+    """نص القائمة الرئيسية ولوحتها، مع سطر رعاية واحد إن كان مسموحًا.
+
+    الرعاية تُعرض هنا فقط: لا تُدفع كرسالة، ولا تدخل أي شاشة محتوى ديني.
+    """
+    text = WELCOME_TEXT.format(name=_name(db_user))
+    markup = main_menu(db_user.id)
+    ad = await ads_service.pick_ad(session, db_user.id)
+    if ad is None:
+        return text, markup
+    await ads_service.record_impression(session, ad, db_user.id)
+    return text + "\n\n" + ads_service.ad_line(ad), ads_service.with_ad_button(markup, ad)
 
 
 def _name(message_or_user) -> str:
@@ -43,13 +58,15 @@ async def cmd_start(message: Message, session: AsyncSession, db_user, state) -> 
             )
         except Exception:  # noqa: BLE001
             pass
-    await message.answer(text, reply_markup=main_menu(db_user.id))
+    text, markup = await menu_view(session, db_user)
+    await message.answer(text, reply_markup=markup)
 
 
 @router.message(Command("menu"))
-async def cmd_menu(message: Message, db_user, state) -> None:
+async def cmd_menu(message: Message, session: AsyncSession, db_user, state) -> None:
     await state.clear()
-    await message.answer("🏠 القائمة الرئيسية:", reply_markup=main_menu(db_user.id))
+    text, markup = await menu_view(session, db_user)
+    await message.answer(text, reply_markup=markup)
 
 
 @router.message(Command("help"))
@@ -67,19 +84,20 @@ async def cmd_help(message: Message, db_user) -> None:
 
 
 @router.message(Command("cancel"))
-async def cmd_cancel(message: Message, state) -> None:
+async def cmd_cancel(message: Message, session: AsyncSession, db_user, state) -> None:
     await state.clear()
-    await message.answer("تم الإلغاء. اختر من القائمة:", reply_markup=main_menu(message.from_user.id))
+    text, markup = await menu_view(session, db_user)
+    await message.answer("تم الإلغاء. اختر من القائمة:\n\n" + text, reply_markup=markup)
 
 
 @router.callback_query(F.data == "menu:main")
-async def cb_main_menu(callback: CallbackQuery, db_user) -> None:
+async def cb_main_menu(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     await callback.answer()
-    text = WELCOME_TEXT.format(name=_name(callback.from_user))
+    text, markup = await menu_view(session, db_user)
     try:
-        await callback.message.edit_text(text, reply_markup=main_menu(db_user.id))
+        await callback.message.edit_text(text, reply_markup=markup)
     except Exception:  # الرسالة قديمة أو غير قابلة للتعديل
-        await callback.message.answer(text, reply_markup=main_menu(db_user.id))
+        await callback.message.answer(text, reply_markup=markup)
 
 
 @router.callback_query(F.data == "noop")
@@ -88,5 +106,5 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "go:menu")
-async def cb_go_menu(callback: CallbackQuery, db_user) -> None:
-    await cb_main_menu(callback, db_user)
+async def cb_go_menu(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await cb_main_menu(callback, session, db_user)

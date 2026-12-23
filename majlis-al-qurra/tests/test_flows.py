@@ -545,3 +545,109 @@ async def test_quran_long_surah_failure_tells_the_user_why(dp, bot, session_fact
     answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
     assert answers and answers[-1].show_alert
     assert "50 ميجابايت" in (answers[-1].text or "")
+
+
+async def _enable_ads(session_factory, enabled=True, text="مكتبة النور — مصاحف وهدايا"):
+    from bot.database.models import Ad, AppSetting
+    async with session_factory() as s:
+        s.add(AppSetting(key="ads_enabled", value={"enabled": enabled}))
+        ad = Ad(text=text, url="https://example.test/noor", is_active=True)
+        s.add(ad)
+        await s.commit()
+        return ad.id
+
+
+async def test_menu_shows_one_sponsored_line_then_holds_it_back(dp, bot, session_factory):
+    ad_id = await _enable_ads(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "menu:main"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    text = edits[-1].text
+    assert "رعاية" in text and "مكتبة النور" in text
+    buttons = [b for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any(b.callback_data == f"ad:go:{ad_id}" for b in buttons)
+    # ظهور واحد مسجّل
+    from sqlalchemy import select
+    from bot.database.models import Ad
+    async with session_factory() as s:
+        ad = (await s.execute(select(Ad).where(Ad.id == ad_id))).scalar_one()
+        assert ad.impressions == 1
+    # فتح القائمة مرة أخرى بعد قليل: لا سطر جديد (حد نصف الساعة)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "menu:main", update_id=41))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "رعاية" not in edits[-1].text
+
+
+async def test_menu_has_no_ad_when_switch_is_off(dp, bot, session_factory):
+    await _enable_ads(session_factory, enabled=False)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "menu:main"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "رعاية" not in edits[-1].text
+
+
+async def test_menu_has_no_ad_before_any_ad_exists(dp, bot, session_factory):
+    from bot.database.models import AppSetting
+    async with session_factory() as s:
+        s.add(AppSetting(key="ads_enabled", value={"enabled": True}))
+        await s.commit()
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "menu:main"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "رعاية" not in edits[-1].text
+
+
+async def test_religious_screens_never_show_the_ad(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _enable_ads(session_factory)
+    for data in ["m:quran", "m:mushaf", "m:adhkar", "m:hadith", "m:prayer", "q:reciters:0"]:
+        bot.session.calls.clear()
+        await dp.feed_update(bot, _callback_update(8001, data))
+        edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+        sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+        texts = [m.text or "" for m in edits] + [m.text or "" for m in sends]
+        assert texts, data
+        assert not any("رعاية" in t for t in texts), data
+
+
+async def test_ad_click_counts_and_opens_the_link(dp, bot, session_factory):
+    ad_id = await _enable_ads(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"ad:go:{ad_id}"))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and answers[-1].url == "https://example.test/noor"
+    from sqlalchemy import select
+    from bot.database.models import Ad
+    async with session_factory() as s:
+        ad = (await s.execute(select(Ad).where(Ad.id == ad_id))).scalar_one()
+        assert ad.clicks == 1
+
+
+async def test_owner_ad_panel_and_add_flow(dp, bot, session_factory):
+    await dp.feed_update(bot, _message_update(7001, "/start"))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "adm:revenue", update_id=61))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "الإعلانات في بوت محتوى ديني" in edits[-1].text
+    assert any(
+        b.callback_data == "adm:ads:list"
+        for row in edits[-1].reply_markup.inline_keyboard for b in row
+    )
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "adm:ads:list", update_id=62))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "لا توجد إعلانات بعد" in edits[-1].text
+    # إضافة إعلان: النص ثم الرابط
+    await dp.feed_update(bot, _callback_update(7001, "adm:ads:new", update_id=63))
+    await dp.feed_update(bot, _message_update(7001, "مكتبة النور — مصاحف وهدايا", update_id=64))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "https://example.test/noor", update_id=65))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert any("أُضيف الإعلان" in (m.text or "") for m in sends)
+    from sqlalchemy import select
+    from bot.database.models import Ad
+    async with session_factory() as s:
+        ad = (await s.execute(select(Ad))).scalars().first()
+        assert ad is not None and ad.is_active and ad.text.startswith("مكتبة النور")

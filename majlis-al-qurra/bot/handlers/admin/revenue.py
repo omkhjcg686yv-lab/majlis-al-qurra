@@ -12,7 +12,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.database.models import AppSetting, RevenueRecord
+from bot.database.models import Ad, AppSetting, RevenueRecord
+from bot.services import ads_service
 from bot.handlers.admin.common import guard
 from bot.security.audit import log_admin_action
 
@@ -31,6 +32,8 @@ class RevenueStates(StatesGroup):
     title = State()
     amount = State()
     note = State()
+    ad_text = State()
+    ad_url = State()
 
 
 async def _ads_enabled(session: AsyncSession) -> bool:
@@ -55,10 +58,23 @@ async def admin_revenue(callback: CallbackQuery, session: AsyncSession) -> None:
         await session.execute(select(RevenueRecord).order_by(RevenueRecord.id.desc()).limit(10))
     ).scalars().all()
     ads_on = await _ads_enabled(session)
+    active_ads = (
+        await session.execute(select(func.count(Ad.id)).where(Ad.is_active.is_(True)))
+    ).scalar_one()
+    impressions = (
+        await session.execute(select(func.coalesce(func.sum(Ad.impressions), 0)))
+    ).scalar_one()
+    clicks = (
+        await session.execute(select(func.coalesce(func.sum(Ad.clicks), 0)))
+    ).scalar_one()
     lines = [
         "💰 <b>الإيرادات والتبرعات</b>\n",
         "الإعلانات: " + ("✅ مفعّلة" if ads_on else "⛔ معطّلة"),
+        f"إعلانات نشطة: {active_ads} • ظهور: {impressions} • نقر: {clicks}",
         "ℹ️ لا توجد اشتراكات إجبارية ولا محتوى مدفوع، ولا إعلانات داخل نصوص القرآن.",
+        "ℹ️ الإعلانات في بوت محتوى ديني تُدرّ مبالغ صغيرة جدًا (غالبًا أقل من تكلفة "
+        "الاستضافة)، وقد تُضايق بعض المستخدمين فيتركون البوت. الأرقام أعلاه هي "
+        "الحقيقة كما هي، لا توقّعًا.",
     ]
     if totals:
         lines.append("\n<b>الإجمالي حسب النوع</b>")
@@ -74,6 +90,7 @@ async def admin_revenue(callback: CallbackQuery, session: AsyncSession) -> None:
     kb = InlineKeyboardBuilder()
     kb.button(text="➕ تسجيل إيراد/تبرع", callback_data="adm:revenue:add")
     kb.button(text="⛔ تعطيل الإعلانات" if ads_on else "✅ تفعيل الإعلانات", callback_data="adm:revenue:ads")
+    kb.button(text="📣 إدارة الإعلانات", callback_data="adm:ads:list")
     kb.adjust(2)
     kb.row(InlineKeyboardButton(text="🔙 لوحة المالك", callback_data="adm:home"),
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
@@ -177,3 +194,190 @@ async def admin_revenue_note(message: Message, state: FSMContext, session: Async
     kb.button(text="🏠 الرئيسية", callback_data="menu:main")
     kb.adjust(2)
     await message.answer(f"✅ سُجّل الإيراد: {rec.amount:.2f} {rec.currency}.", reply_markup=kb.as_markup())
+
+
+# ---------------------------------------------------------------------------
+# إدارة الإعلانات: إضافة، قائمة، إيقاف/تشغيل، حذف، وأرقام حقيقية
+# ---------------------------------------------------------------------------
+
+ADS_NOTE = (
+    "سطر واحد أسفل القائمة الرئيسية فقط. لا يظهر داخل القرآن أو المصحف أو "
+    "الأذكار أو الحديث أو مواقيت الصلاة، ولا يُرسل كرسالة من تلقاء نفسه."
+)
+
+
+def _ads_list_markup(ads: list[Ad]):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="➕ إعلان جديد", callback_data="adm:ads:new")
+    for ad in ads:
+        kb.button(text=f"⚙️ #{ad.id}", callback_data=f"adm:ads:item:{ad.id}")
+    kb.adjust(1)
+    kb.row(InlineKeyboardButton(text="🔙 الإيرادات", callback_data="adm:revenue"))
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "adm:ads:list")
+async def admin_ads_list(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    await callback.answer()
+    ads = (
+        await session.execute(select(Ad).order_by(Ad.id.desc()).limit(10))
+    ).scalars().all()
+    on = await ads_service.ads_enabled(session)
+    lines = [
+        "📣 <b>الإعلانات</b>",
+        f"المفتاح: {'✅ مفعّل' if on else '⛔ معطّل'}",
+        ADS_NOTE,
+        "",
+    ]
+    if not ads:
+        lines.append("لا توجد إعلانات بعد. أضف واحدًا ليظهر للمستخدمين.")
+    for ad in ads:
+        state = "✅ نشط" if ad.is_active else "⛔ موقوف"
+        lines.append(
+            f"• #{ad.id} {state} — {html.escape(ad.text[:80])}\n"
+            f"   👁 {ad.impressions} ظهور · 🔗 {ad.clicks} نقرة"
+            + (f"\n   {html.escape(ad.url)}" if ad.url else "")
+        )
+    await callback.message.edit_text("\n".join(lines), reply_markup=_ads_list_markup(list(ads)))
+
+
+@router.callback_query(F.data == "adm:ads:new")
+async def admin_ads_new(callback: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    await callback.answer()
+    await state.set_state(RevenueStates.ad_text)
+    await callback.message.edit_text(
+        "📣 <b>إعلان جديد</b>\n1/2 — أرسل نص السطر (أقل من 200 حرف).\n"
+        "مثال: مكتبة النور — مصاحف وهدايا بأسعار مناسبة.",
+        reply_markup=InlineKeyboardBuilder()
+        .row(InlineKeyboardButton(text="🔙 رجوع", callback_data="adm:ads:list"))
+        .as_markup(),
+    )
+
+
+@router.message(RevenueStates.ad_text, F.text)
+async def admin_ads_text(message: Message, state: FSMContext) -> None:
+    text = message.text.strip()
+    if len(text) > 200:
+        await message.answer("النص طويل. اجعله أقل من 200 حرف.")
+        return
+    await state.update_data(ad_text=text)
+    await state.set_state(RevenueStates.ad_url)
+    await message.answer(
+        "2/2 — أرسل رابط الراعي (يبدأ بـhttps://) أو «-» بدون رابط:\n"
+        "بدون رابط يظهر السطر نصًّا فقط بلا زر."
+    )
+
+
+@router.message(RevenueStates.ad_url, F.text)
+async def admin_ads_url(message: Message, state: FSMContext, session: AsyncSession) -> None:
+    raw = message.text.strip()
+    data = await state.get_data()
+    await state.clear()
+    text = data.get("ad_text")
+    if not text:
+        await message.answer("انتهت الجلسة. ابدأ من جديد عبر لوحة الإيرادات.")
+        return
+    url = None
+    if raw not in {"-", "بدون", "لا"}:
+        if not (raw.startswith("http://") or raw.startswith("https://")):
+            await message.answer("الرابط يجب أن يبدأ بـhttp:// أو https://. أعد الإضافة.")
+            return
+        url = raw[:300]
+    ad = Ad(text=text[:200], url=url, is_active=True, created_by=message.from_user.id)
+    session.add(ad)
+    await session.flush()
+    await log_admin_action(
+        session, message.from_user.id, "ad_add", target_id=ad.id, details={"url": bool(url)}
+    )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📣 الإعلانات", callback_data="adm:ads:list")
+    kb.button(text="🏠 الرئيسية", callback_data="menu:main")
+    kb.adjust(2)
+    await message.answer(
+        f"✅ أُضيف الإعلان #{ad.id} وصار نشطًا. سيظهر أسفل القائمة الرئيسية.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:ads:item:"))
+async def admin_ads_item(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    ad = await session.get(Ad, int(callback.data.split(":")[3]))
+    if ad is None:
+        await callback.answer("غير موجود.", show_alert=True)
+        return
+    await callback.answer()
+    lines = [
+        f"📣 <b>الإعلان #{ad.id}</b>",
+        html.escape(ad.text),
+        (f"الرابط: {html.escape(ad.url)}" if ad.url else "بدون رابط"),
+        f"الحالة: {'✅ نشط' if ad.is_active else '⛔ موقوف'}",
+        f"👁 الظهور: {ad.impressions} · 🔗 النقر: {ad.clicks}",
+    ]
+    kb = InlineKeyboardBuilder()
+    kb.button(
+        text="⛔ إيقاف مؤقت" if ad.is_active else "✅ تشغيل",
+        callback_data=f"adm:ads:toggle:{ad.id}",
+    )
+    kb.button(text="🗑 حذف", callback_data=f"adm:ads:del:{ad.id}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="🔙 الإعلانات", callback_data="adm:ads:list"))
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("adm:ads:toggle:"))
+async def admin_ads_toggle(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    ad = await session.get(Ad, int(callback.data.split(":")[3]))
+    if ad is None:
+        await callback.answer("غير موجود.", show_alert=True)
+        return
+    ad.is_active = not ad.is_active
+    await log_admin_action(
+        session, callback.from_user.id, "ad_toggle", target_id=ad.id,
+        details={"active": ad.is_active},
+    )
+    await callback.answer("تم التبديل.")
+    await admin_ads_item(callback, session)
+
+
+@router.callback_query(F.data.startswith("adm:ads:del:"))
+async def admin_ads_delete_ask(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    ad = await session.get(Ad, int(callback.data.split(":")[3]))
+    if ad is None:
+        await callback.answer("غير موجود.", show_alert=True)
+        return
+    await callback.answer()
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🗑 نعم، احذفه", callback_data=f"adm:ads:delok:{ad.id}")
+    kb.button(text="❌ إلغاء", callback_data=f"adm:ads:item:{ad.id}")
+    kb.adjust(2)
+    await callback.message.edit_text(
+        f"حذف الإعلان #{ad.id}؟\n{html.escape(ad.text)}\n\n"
+        f"سيختفي فورًا، وتبقى أرقام ظهوره ونقراته في السجلات فقط.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:ads:delok:"))
+async def admin_ads_delete(callback: CallbackQuery, session: AsyncSession) -> None:
+    if not await guard(callback, session, "revenue.manage"):
+        return
+    ad = await session.get(Ad, int(callback.data.split(":")[3]))
+    if ad is None:
+        await callback.answer("غير موجود.", show_alert=True)
+        return
+    await session.delete(ad)
+    await log_admin_action(
+        session, callback.from_user.id, "ad_delete", target_id=ad.id
+    )
+    await callback.answer("حُذف.")
+    await admin_ads_list(callback, session)
