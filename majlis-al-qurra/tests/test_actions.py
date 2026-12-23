@@ -174,21 +174,17 @@ async def test_send_surah_recitation_large_transcodes(session, user, monkeypatch
     async def fake_head(url):
         return 110_000_000
 
-    async def fake_download(url, dest: Path):
-        dest.write_bytes(b"a" * 2048)
-
-    async def fake_ffprobe(path):
+    async def fake_probe(source):
         return 6901.5
 
-    async def fake_transcode(src: Path, out: Path, duration):
+    async def fake_transcode(src, out: Path, duration):
         out.write_bytes(b"b" * 1024)
         return True
 
     monkeypatch.setattr(quran_service, "resolve_surah_audio", fake_resolve)
     monkeypatch.setattr(act, "_head_size", fake_head)
-    monkeypatch.setattr(act, "_download_audio", fake_download)
-    monkeypatch.setattr(act, "_ffprobe_duration", fake_ffprobe)
-    monkeypatch.setattr(act, "_transcode_to_mp3", fake_transcode)
+    monkeypatch.setattr(act, "_probe_duration", fake_probe)
+    monkeypatch.setattr(act, "_transcode", fake_transcode)
 
     result = await act.send_surah_recitation(msg, session, user, 4, "الحصري")
     assert result["ok"] is True

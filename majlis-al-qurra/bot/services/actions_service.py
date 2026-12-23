@@ -3,9 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
+import os
 import random
 import re
+import shutil
+import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -21,6 +26,8 @@ from bot.database.models import Dhikr, DhikrCategory, Hadith, Reciter
 from bot.services import quran_service
 from bot.services.http import HttpError
 from bot.services.stats_service import record_event
+
+logger = logging.getLogger(__name__)
 
 # حد آمن أقل من حد تيليجرام (50 ميجابايت) للصوت
 SAFE_AUDIO_BYTES = 45 * 1024 * 1024
@@ -431,6 +438,66 @@ def parse_direct_action(text: str | None) -> dict | None:
 # إعداد الملفات الصوتية الكبيرة
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# إعداد الملفات الصوتية الكبيرة
+# ---------------------------------------------------------------------------
+#
+# تيليجرام لا يقبل من البوت ملفًا أكبر من 50 ميجابايت، وتلاوات السور الطويلة
+# (البقرة عند بعض القراء 191 ميجابايت) تتجاوزه، فنضغطها بـffmpeg قبل الإرسال.
+# ffmpeg يُقرأ من الصورة نفسها: Dockerfile يثبّت الحزمة، وبدونها كان كل ضغط
+# يفشل ويظهر للمستخدم خطأ عام.
+
+FFMPEG_BIN = "ffmpeg"
+FFPROBE_BIN = "ffprobe"
+TRANSCODE_TIMEOUT = 600.0
+PROBE_TIMEOUT = 60.0
+AUDIO_TMP_DIR = Path(tempfile.gettempdir()) / "majlis_audio"
+_STALE_TMP_SECONDS = 3600
+
+
+class AudioPrepError(HttpError):
+    """فشل تجهيز الصوت، برسالة عربية صالحة للعرض للمستخدم مباشرة."""
+
+
+def ffmpeg_ready() -> bool:
+    """هل أدوات الضغط موجودة في هذه الصورة؟"""
+    return bool(shutil.which(FFMPEG_BIN) and shutil.which(FFPROBE_BIN))
+
+
+def ffmpeg_version() -> str:
+    """نسخة ffmpeg للتسجيل عند الإقلاع (تكشف صورة نُشرت بلا ffmpeg)."""
+    try:
+        out = subprocess.run(
+            [FFMPEG_BIN, "-version"], capture_output=True, text=True, timeout=10
+        )
+        first = (out.stdout or "").splitlines()
+        return first[0] if first else "unknown"
+    except Exception:  # noqa: BLE001
+        return "غير متاح"
+
+
+def _free_bytes(path: Path) -> int:
+    try:
+        stats = os.statvfs(path)
+    except OSError:
+        return 0
+    return stats.f_bavail * stats.f_frsize
+
+
+def _purge_stale_tmp() -> None:
+    """يحذف بقايا عمليات سابقة قُتلت في منتصف الضغط."""
+    try:
+        cutoff = time.time() - _STALE_TMP_SECONDS
+        for leftover in AUDIO_TMP_DIR.glob("*"):
+            try:
+                if leftover.is_file() and leftover.stat().st_mtime < cutoff:
+                    leftover.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 async def _head_size(url: str) -> int | None:
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
@@ -443,14 +510,15 @@ async def _head_size(url: str) -> int | None:
         return None
 
 
-async def _ffprobe_duration(path: Path) -> float | None:
+async def _probe_duration(source: str | Path) -> float | None:
+    """مدة الملف بالثواني. تعمل على مسار محلي أو على رابط HTTP مباشرة."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+            FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(source),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=PROBE_TIMEOUT)
         if proc.returncode == 0:
             return float(out.decode().strip())
     except Exception:  # noqa: BLE001
@@ -460,14 +528,12 @@ async def _ffprobe_duration(path: Path) -> float | None:
 
 _MPEG1_BITRATES = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
 _MPEG2_BITRATES = [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+# أقصى حجم نستهدفه: 92% من الحد الآمن، ليبقى هامش لترويسة MP3 وتقريب المعدل
+_TARGET_BYTES = int(SAFE_AUDIO_BYTES * 0.92)
 
 
-def pick_mp3_options(duration: float | None) -> tuple[int, int]:
-    """يختار معدل بتّ وسرعة عيّنات MP3 مناسبتين لحجم أقل من حد تيليجرام."""
-    if duration and duration > 0:
-        target_kbps = int(SAFE_AUDIO_BYTES * 0.9 * 8 / duration / 1000)
-    else:
-        target_kbps = 48
+def _option_for(target_kbps: int) -> tuple[int, int]:
+    """أعلى معدل بتّ مسموح لا يتجاوز المطلوب، مع سرعة العيّنات المناسبة."""
     if target_kbps >= 32:
         allowed = [b for b in _MPEG1_BITRATES if b <= target_kbps]
         return (max(allowed) if allowed else 32), 44100
@@ -475,29 +541,85 @@ def pick_mp3_options(duration: float | None) -> tuple[int, int]:
     return (max(allowed) if allowed else 16), 22050
 
 
-async def _transcode_to_mp3(src: Path, out: Path, duration: float | None) -> bool:
-    primary = pick_mp3_options(duration)
-    candidates = [primary]
-    for opt in ((48, 44100), (32, 44100), (24, 22050), (16, 22050)):
-        if opt not in candidates:
-            candidates.append(opt)
-    for bitrate, sample_rate in candidates:
-        try:
-            if out.exists():
-                out.unlink()
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(src), "-vn", "-ac", "1", "-ar", str(sample_rate),
-                "-b:a", f"{bitrate}k", "-f", "mp3", str(out),
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.wait_for(proc.communicate(), timeout=300)
-        except Exception:  # noqa: BLE001
+def pick_mp3_options(duration: float | None) -> tuple[int, int]:
+    """يختار معدل بتّ وسرعة عيّنات MP3 مناسبتين لحجم أقل من حد تيليجرام."""
+    if duration and duration > 0:
+        target_kbps = int(_TARGET_BYTES * 8 / duration / 1000)
+    else:
+        target_kbps = 48
+    return _option_for(target_kbps)
+
+
+async def _run_ffmpeg(
+    src: str | Path,
+    out: Path,
+    bitrate: int,
+    sample_rate: int,
+    timeout: float = TRANSCODE_TIMEOUT,
+) -> bool:
+    """يشغّل ffmpeg مرة واحدة. يقتل العملية عند انتهاء المهلة حتى لا تبقى معلّقة."""
+    try:
+        if out.exists():
+            out.unlink()
+    except OSError:
+        pass
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            FFMPEG_BIN, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-threads", "1",
+            "-i", str(src), "-vn", "-ac", "1", "-ar", str(sample_rate),
+            "-b:a", f"{bitrate}k", "-f", "mp3", str(out),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:  # noqa: BLE001
+                pass
+        logger.warning("ffmpeg timed out after %.0fs for %s", timeout, src)
+        return False
+    except Exception:  # noqa: BLE001
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+    if proc.returncode != 0:
+        logger.warning("ffmpeg failed (%s): %s", proc.returncode, (err or b"").decode()[:300])
+        return False
+    return out.exists() and out.stat().st_size > 0
+
+
+async def _transcode(src: str | Path, out: Path, duration: float | None) -> bool:
+    """يضغط الصوت تحت الحد الآمن، ويعيد المحاولة بمعدل أقل إن تجاوزه."""
+    bitrate, sample_rate = pick_mp3_options(duration)
+    for attempt in range(3):
+        if not await _run_ffmpeg(src, out, bitrate, sample_rate):
             return False
-        if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            continue
-        if out.stat().st_size <= HARD_AUDIO_BYTES:
+        size = out.stat().st_size
+        if size <= SAFE_AUDIO_BYTES:
             return True
+        if not duration or duration <= 0:
+            # بلا مدة معروفة لا يمكن حساب المعدل، فننزل درجة كاملة
+            lower = _option_for(bitrate - 1)
+            if lower[0] >= bitrate:
+                return False
+            bitrate, sample_rate = lower
+            continue
+        # نعيد الحساب من الحجم الفعلي حتى ندخل تحت الحد من المحاولة التالية
+        target_kbps = int(bitrate * _TARGET_BYTES / size)
+        lower = _option_for(target_kbps)
+        if lower[0] >= bitrate:
+            return False
+        logger.info(
+            "audio too big at %sk (%s bytes), retrying at %sk", bitrate, size, lower[0]
+        )
+        bitrate, sample_rate = lower
     return False
 
 
@@ -511,35 +633,66 @@ async def _download_audio(url: str, dest: Path) -> None:
 
 
 async def prepare_audio_source(url: str) -> tuple[str | Path, Path | None, bool]:
-    """يرجع مصدر الصوت للإرسال، ومسارًا محليًا مؤقتًا للحذف إن جرى ضغط الملف."""
+    """يرجع مصدر الصوت للإرسال، ومسارًا محليًا مؤقتًا للحذف إن جرى ضغط الملف.
+
+    الضغط يجري من الرابط مباشرة (ffmpeg يقرأ HTTP)، فلا نكتب نسخة من الملف
+    الأصلي على القرص: أسوأ حالة قسناها 191 ميجابايت صارت 34 ميجابايت ناتجة فقط.
+    وإن رفض الخادم البث المباشر ننزّل الملف ثم نضغطه، ونحذف كل شيء في كل مسار.
+    """
     size = await _head_size(url)
-    if size is None or size <= SAFE_AUDIO_BYTES:
+    if size is not None and size <= SAFE_AUDIO_BYTES:
         return url, None, False
-    tmp_dir = Path(tempfile.gettempdir()) / "majlis_audio"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    if not ffmpeg_ready():
+        logger.error("ffmpeg/ffprobe غير مثبّتين في الصورة: لا يمكن ضغط التلاوات الطويلة.")
+        raise AudioPrepError(
+            "تعذّر تجهيز التلاوة: أداة الضغط غير متوفرة على الخادم حاليًا. "
+            "جرّب سورة أقصر، أو أبلغ المطوّر."
+        )
+    AUDIO_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    _purge_stale_tmp()
     tag = uuid.uuid4().hex
-    src = tmp_dir / f"src_{tag}.mp3"
-    out = tmp_dir / f"out_{tag}.mp3"
-    try:
-        await _download_audio(url, src)
-        if src.stat().st_size <= SAFE_AUDIO_BYTES:
-            return src, src, False
-        duration = await _ffprobe_duration(src)
-        ok = await _transcode_to_mp3(src, out, duration)
-        if not ok:
-            raise HttpError("تعذّر تجهيز التلاوة الصوتية بحجم مناسب للإرسال.")
-        try:
-            src.unlink()
-        except OSError:
-            pass
-        return out, out, True
-    except Exception:
-        for p in (src, out):
+    src = AUDIO_TMP_DIR / f"src_{tag}.mp3"
+    out = AUDIO_TMP_DIR / f"out_{tag}.mp3"
+
+    def _cleanup(*paths: Path) -> None:
+        for path in paths:
             try:
-                p.unlink()
+                path.unlink()
             except OSError:
                 pass
+
+    try:
+        duration = await _probe_duration(url)
+        if await _transcode(url, out, duration):
+            return out, out, True
+        # الخادم لم يسمح بالبث المباشر: ننزّل ثم نضغط
+        needed = (size or 0) + SAFE_AUDIO_BYTES
+        if size is not None and _free_bytes(AUDIO_TMP_DIR) < needed:
+            raise AudioPrepError(
+                "المساحة المؤقتة على الخادم لا تكفي لتجهيز هذه التلاوة الآن. "
+                "جرّب سورة أقصر أو أعد المحاولة بعد قليل."
+            )
+        await _download_audio(url, src)
+        if src.stat().st_size <= SAFE_AUDIO_BYTES:
+            src.replace(out)
+            return out, out, False
+        duration = duration or await _probe_duration(src)
+        if await _transcode(src, out, duration):
+            return out, out, True
+        raise AudioPrepError(
+            "التلاوة أطول من أن تُرسل على تيليجرام (الحد 50 ميجابايت) حتى بعد الضغط."
+        )
+    except AudioPrepError:
+        _cleanup(src, out)
         raise
+    except Exception as exc:  # noqa: BLE001
+        _cleanup(src, out)
+        logger.exception("audio preparation failed for %s", url)
+        raise AudioPrepError(
+            "تعذّر تجهيز التلاوة الصوتية، حاول مرة أخرى بعد قليل."
+        ) from exc
+    finally:
+        _cleanup(src)
 
 
 def _cleanup_local(path: Path | None) -> None:
@@ -639,7 +792,10 @@ async def send_surah_recitation(
             caption=caption,
             reply_markup=kb.as_markup(),
         )
+    except AudioPrepError as exc:
+        return {"ok": False, "message": f"{exc}"}
     except Exception as exc:  # noqa: BLE001
+        logger.exception("failed to send recitation for %s", url)
         return {"ok": False, "message": f"تعذّر إرسال التلاوة: {exc}"}
     finally:
         _cleanup_local(local_path)

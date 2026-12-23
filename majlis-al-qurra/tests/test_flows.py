@@ -514,3 +514,34 @@ async def test_quran_partial_reciter_detail_keeps_its_text(dp, bot, session_fact
     assert edits
     text = edits[-1].text
     assert name_ar in text and "الرواية" in text and "عدد السور المتاحة" in text
+
+
+async def test_quran_long_surah_failure_tells_the_user_why(dp, bot, session_factory, monkeypatch):
+    """السورة الطويلة: تظهر رسالة «جارٍ التجهيز»، وعند الفشل سبب مفهوم لا خطأ عام."""
+    await _seed(session_factory)
+    from sqlalchemy import select
+    from bot.database.models import Reciter
+    from bot.services import actions_service
+    async with session_factory() as s:
+        reciter = (await s.execute(select(Reciter).where(Reciter.slug == "minshawi"))).scalar_one_or_none()
+        if reciter is None:
+            reciter = (await s.execute(select(Reciter).limit(1))).scalar_one()
+        rid = reciter.id
+
+    async def fake_head(url):
+        return 131_473_974
+
+    async def fake_prepare(url):
+        raise actions_service.AudioPrepError(
+            "التلاوة أطول من أن تُرسل على تيليجرام (الحد 50 ميجابايت) حتى بعد الضغط."
+        )
+
+    monkeypatch.setattr(actions_service, "_head_size", fake_head)
+    monkeypatch.setattr(actions_service, "prepare_audio_source", fake_prepare)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:play:{rid}:2"))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert any("جارٍ تجهيزها" in (m.text or "") for m in sends)
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and answers[-1].show_alert
+    assert "50 ميجابايت" in (answers[-1].text or "")

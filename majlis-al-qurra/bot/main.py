@@ -55,6 +55,17 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     async with session_factory() as session:
         counts = await seed_all(session)
     logger.info("Seed completed: %s", counts)
+    from bot.services import actions_service
+
+    if actions_service.ffmpeg_ready():
+        logger.info(
+            "ffmpeg/ffprobe جاهزان: %s — ضغط التلاوات الطويلة يعمل.",
+            actions_service.ffmpeg_version(),
+        )
+    else:
+        logger.error(
+            "ffmpeg/ffprobe غير مثبّتين في الصورة — التلاوات الأكبر من 45 ميجابايت ستفشل."
+        )
     try:
         await bot.set_my_commands(COMMANDS)
     except Exception as exc:

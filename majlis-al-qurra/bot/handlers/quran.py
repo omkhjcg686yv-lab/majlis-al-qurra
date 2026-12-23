@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -518,9 +519,26 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
             reply_markup=kb.as_markup(),
         )
         await callback.answer()
+    except actions_service.AudioPrepError as exc:
+        # سبب مفهوم للمستخدم بدل الخطأ العام (مثلًا أداة ضغط غير متوفرة)
+        logger.warning("audio prep failed reciter=%s surah=%s: %s", reciter.slug, surah_number, exc)
+        await callback.answer(f"{exc}", show_alert=True)
+    except TelegramBadRequest as exc:
+        logger.warning("telegram rejected audio reciter=%s surah=%s: %s", reciter.slug, surah_number, exc)
+        detail = str(exc).lower()
+        if "too big" in detail or "large" in detail:
+            text = (
+                "التلاوة أكبر من حد تيليجرام (50 ميجابايت) حتى بعد الضغط. "
+                "جرّب سورة أقصر من قائمة السور."
+            )
+        else:
+            text = "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل."
+        await callback.answer(text, show_alert=True)
     except Exception:  # noqa: BLE001
         logger.exception("Failed to send surah audio reciter=%s surah=%s", reciter.slug, surah_number)
-        await callback.answer("تعذّر إرسال الملف الصوتي، حاول مرة أخرى.", show_alert=True)
+        await callback.answer(
+            "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل.", show_alert=True
+        )
     finally:
         actions_service._cleanup_local(local_path)
         if status_msg is not None:

@@ -8,6 +8,14 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# ffmpeg/ffprobe: ضغط التلاوات الطويلة التي تتجاوز حد تيليجرام (50 ميجابايت).
+# بدونهما كان كل إرسال لسورة طويلة يفشل بخطأ عام عند المستخدم.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffmpeg -version | head -n 1 \
+    && ffprobe -version | head -n 1
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
