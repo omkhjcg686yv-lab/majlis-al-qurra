@@ -1,0 +1,610 @@
+"""قسم القرآن الكريم — مكتبة صوتية للقراء والسور."""
+from __future__ import annotations
+
+import html
+import logging
+import math
+import os
+from pathlib import Path
+
+from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bot.content.reciter_availability import available_surahs, is_surah_available, surah_count
+from bot.content.seed_utmani import UTMANI_VIDEOS
+from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
+from bot.database.models import Favorite, Reciter
+from bot.keyboards.common import back_home, main_menu, nav_kb, paginate_kb
+from bot.services import actions_service, haram_thumb_service, quran_service
+from bot.services.http import HttpError
+from bot.services.stats_service import record_event
+
+logger = logging.getLogger(__name__)
+router = Router(name="quran")
+
+PAGE_SIZE = 8
+SURAH_PAGE_SIZE = 12
+UTMANI_PAGE_SIZE = 6
+
+
+async def _safe_edit_text(message: Message, text: str, reply_markup=None) -> None:
+    """يعدّل رسالة نصية، أو يستبدل رسالة صورة برسالة نصية جديدة."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except Exception:  # noqa: BLE001
+        try:
+            await message.delete()
+        except Exception:  # noqa: BLE001
+            pass
+        await message.answer(text, reply_markup=reply_markup)
+
+
+async def _show_photo(
+    callback: CallbackQuery,
+    photo_path: str,
+    caption: str,
+    reply_markup,
+) -> None:
+    """يعرض صورة جديدة أو يستبدل الصورة الحالية، بدل رسالة نصية سابقة."""
+    if getattr(callback.message, "photo", None):
+        try:
+            await callback.message.edit_media(
+                InputMediaPhoto(media=FSInputFile(photo_path)),
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        await callback.message.delete()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await callback.message.answer_photo(
+            FSInputFile(photo_path),
+            caption=caption,
+            reply_markup=reply_markup,
+        )
+    except Exception:  # noqa: BLE001
+        await callback.message.answer(caption, reply_markup=reply_markup)
+
+
+class QuranStates(StatesGroup):
+    search_reciter = State()
+    search_surah = State()
+
+
+def _style_label(reciter: Reciter) -> str:
+    if "المعلِّم" in reciter.name_ar or "المعلم" in reciter.name_ar:
+        return "المصحف المعلِّم"
+    if "1387" in reciter.name_ar:
+        return "تسجيل عام 1387هـ"
+    return "مجوَّد" if reciter.style == "mujawwad" else "مرتَّل"
+
+
+async def _reciters_page(session: AsyncSession, page: int) -> tuple[list[Reciter], int]:
+    total = (
+        await session.execute(select(func.count(Reciter.id)).where(Reciter.is_active.is_(True)))
+    ).scalar_one()
+    pages = max(1, math.ceil(total / PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    rows = (
+        await session.execute(
+            select(Reciter)
+            .where(Reciter.is_active.is_(True))
+            .order_by(Reciter.sort_order, Reciter.id)
+            .offset(page * PAGE_SIZE)
+            .limit(PAGE_SIZE)
+        )
+    ).scalars().all()
+    return list(rows), pages
+
+
+@router.callback_query(F.data == "m:quran")
+async def quran_home(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    await record_event(session, db_user.id, "section_open", "quran")
+    reciters, pages = await _reciters_page(session, 0)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎙️ المنشاوي", callback_data="q:minshawi")
+    kb.button(text="🎙️ محمود خليل الحصري", callback_data="q:husary")
+    kb.button(text="🎙️ محمود علي البنا", callback_data="q:banna")
+    kb.button(text="🎙️ مصطفى إسماعيل", callback_data="q:ismail")
+    kb.button(text="🎙️ أحمد نعينع", callback_data="q:naina")
+    kb.button(text="🎙️ محمد أبو السعود العتموني", callback_data="q:utmani:0")
+    kb.button(text="🎙️ قائمة القراء", callback_data="q:reciters:0")
+    kb.button(text="🔎 البحث عن قارئ", callback_data="q:search_reciter")
+    kb.button(text="🔎 البحث عن سورة", callback_data="q:search_surah")
+    kb.button(text="⏯️ متابعة آخر استماع", callback_data="q:last")
+    kb.adjust(2)
+    kb.row(*nav_kb("menu:main"))
+    text = (
+        "📖 <b>القرآن الكريم</b>\n\n"
+        "مكتبة صوتية منظمة لأشهر القراء. اختر قارئًا لتصفح سوره، "
+        "أو ابحث عن قارئ أو سورة بالاسم.\n\n"
+        "عدد القراء المتاحين حاليًا: <b>{count}</b>".format(
+            count=(await session.execute(select(func.count(Reciter.id)).where(Reciter.is_active.is_(True)))).scalar_one()
+        )
+    )
+    await _safe_edit_text(callback.message, text, kb.as_markup())
+
+
+@router.callback_query(F.data == "q:minshawi")
+async def quran_minshawi(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    await _reciter_family(
+        callback,
+        session,
+        "minshawi%",
+        "تلاوات الشيخ محمد صديق المنشاوي",
+        "تلاوات الشيخ محمد صديق المنشاوي غير متاحة حاليًا.",
+    )
+
+
+async def _reciter_family(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    slug_prefix: str,
+    title: str,
+    empty_text: str,
+) -> None:
+    rows = (
+        await session.execute(
+            select(Reciter)
+            .where(Reciter.is_active.is_(True), Reciter.slug.like(slug_prefix))
+            .order_by(Reciter.sort_order, Reciter.id)
+        )
+    ).scalars().all()
+    if not rows:
+        await _safe_edit_text(callback.message, empty_text, back_home("m:quran"))
+        return
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:reciter:{r.id}:0")
+    kb.adjust(1)
+    kb.row(*nav_kb("m:quran"))
+    await _safe_edit_text(
+        callback.message,
+        f"🎙️ <b>{title}</b>\n\n"
+        "اختر النسخة التي تريد الاستماع إليها — كل نسخة تضم 114 سورة كاملة:",
+        kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data == "q:husary")
+async def quran_husary(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    await _reciter_family(
+        callback,
+        session,
+        "husary%",
+        "تلاوات الشيخ محمود خليل الحصري",
+        "تلاوات الشيخ محمود خليل الحصري غير متاحة حاليًا.",
+    )
+
+
+@router.callback_query(F.data == "q:banna")
+async def quran_banna(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    await _reciter_family(
+        callback,
+        session,
+        "banna%",
+        "تلاوات الشيخ محمود علي البنا",
+        "تلاوات الشيخ محمود علي البنا غير متاحة حاليًا.",
+    )
+
+
+@router.callback_query(F.data == "q:ismail")
+async def quran_ismail(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    await _reciter_family(
+        callback,
+        session,
+        "mustafa_ismail%",
+        "تلاوات الشيخ مصطفى إسماعيل",
+        "تلاوات الشيخ مصطفى إسماعيل غير متاحة حاليًا.",
+    )
+
+
+@router.callback_query(F.data == "q:naina")
+async def quran_naina(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    await _reciter_family(
+        callback,
+        session,
+        "ahmad_naina%",
+        "تلاوات الشيخ أحمد نعينع",
+        "تلاوات الشيخ أحمد نعينع غير متاحة حاليًا.",
+    )
+
+
+@router.callback_query(F.data.startswith("q:utmani:"))
+async def quran_utmani(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    _, _, page_s = callback.data.split(":")
+    page = int(page_s)
+    total = len(UTMANI_VIDEOS)
+    pages = max(1, math.ceil(total / UTMANI_PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    chunk = UTMANI_VIDEOS[page * UTMANI_PAGE_SIZE:(page + 1) * UTMANI_PAGE_SIZE]
+    await record_event(session, db_user.id, "section_open", "utmani")
+    kb = InlineKeyboardBuilder()
+    for i, item in enumerate(chunk, 1):
+        kb.button(text=f"▶️ {i}", url=item["url"])
+    kb.adjust(3)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"q:utmani:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"q:utmani:{page + 1}"))
+    kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="🔙 رجوع", callback_data="m:quran"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    caption = (
+        f"🎙️ <b>تلاوات الشيخ محمد أبو السعود العتموني</b>\n"
+        f"من قناته الرسمية على يوتيوب ({total} تلاوة) — الصفحة {page + 1}/{pages}\n"
+        "اضغط على رقم التلاوة لمشاهدتها على يوتيوب:"
+    )
+    grid_items = [{"title": v["title"], "thumb": v["thumb"]} for v in chunk]
+    grid_path = await haram_thumb_service.render_grid_async(
+        grid_items,
+        page,
+        pages,
+        header=f"تلاوات الشيخ محمد أبو السعود العتموني — صفحة {page + 1} من {pages}",
+    )
+    try:
+        await _show_photo(callback, grid_path, caption, kb.as_markup())
+    finally:
+        try:
+            os.remove(grid_path)
+        except OSError:
+            pass
+
+
+@router.callback_query(F.data.startswith("q:reciters:"))
+async def quran_reciters(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    page = int(callback.data.split(":")[2])
+    reciters, pages = await _reciters_page(session, page)
+    if not reciters:
+        await callback.message.edit_text("لا يوجد قراء مضافون بعد.", reply_markup=back_home("m:quran"))
+        return
+    kb = InlineKeyboardBuilder()
+    for r in reciters:
+        kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:reciter:{r.id}:{page}")
+    kb.adjust(1)
+    kb.row(*nav_kb("m:quran"))
+    # أزرار الصفحات
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"q:reciters:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"q:reciters:{page + 1}"))
+    kb.row(*nav)
+    await callback.message.edit_text(
+        f"🎙️ <b>قائمة القراء</b> — صفحة {page + 1} من {pages}\nاختر قارئًا:",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("q:reciter:"))
+async def quran_reciter_detail(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    _, _, rid, list_page = callback.data.split(":")
+    reciter = await session.get(Reciter, int(rid))
+    if reciter is None or not reciter.is_active:
+        await callback.answer("القارئ غير متاح.", show_alert=True)
+        return
+    fav = (
+        await session.execute(
+            select(Favorite).where(
+                Favorite.user_id == db_user.id,
+                Favorite.item_type == "reciter",
+                Favorite.item_id == str(reciter.id),
+            )
+        )
+    ).scalar_one_or_none()
+    style = _style_label(reciter)
+    text = (
+        f"🎙️ <b>{html.escape(reciter.name_ar)}</b>\n"
+        f"{html.escape(reciter.name_en)}\n\n"
+        f"• الرواية: {html.escape(reciter.riwaya)}\n"
+        f"• الأداء: {style}\n"
+        f"• عدد السور المتاحة: {surah_count(reciter.slug)} سورة كاملة\n"
+        if surah_count(reciter.slug) == 114
+        else f"• عدد السور المتاحة: {surah_count(reciter.slug)} سورة\n"
+    )
+    if reciter.bio:
+        text += f"\n{html.escape(reciter.bio)}"
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📜 سور القارئ", callback_data=f"q:surahs:{reciter.id}:0")
+    kb.button(
+        text="💔 إزالة من المفضلة" if fav else "❤️ إضافة للمفضلة",
+        callback_data=f"q:favrec:{reciter.id}",
+    )
+    kb.adjust(1)
+    kb.row(InlineKeyboardButton(text="🔙 رجوع", callback_data=f"q:reciters:{list_page}"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    await callback.message.edit_text(text, reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data.startswith("q:favrec:"))
+async def quran_fav_reciter(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    rid = int(callback.data.split(":")[2])
+    reciter = await session.get(Reciter, rid)
+    if reciter is None:
+        await callback.answer("القارئ غير متاح.", show_alert=True)
+        return
+    fav = (
+        await session.execute(
+            select(Favorite).where(
+                Favorite.user_id == db_user.id,
+                Favorite.item_type == "reciter",
+                Favorite.item_id == str(rid),
+            )
+        )
+    ).scalar_one_or_none()
+    if fav:
+        await session.delete(fav)
+        await callback.answer("أُزيل من المفضلة.")
+    else:
+        session.add(Favorite(user_id=db_user.id, item_type="reciter", item_id=str(rid), title=reciter.name_ar))
+        await callback.answer("أُضيف إلى المفضلة ❤️")
+    await quran_reciter_detail(callback, session, db_user)
+
+
+@router.callback_query(F.data.startswith("q:surahs:"))
+async def quran_surahs(callback: CallbackQuery, session: AsyncSession) -> None:
+    await callback.answer()
+    _, _, rid, page_s = callback.data.split(":")
+    rid, page = int(rid), int(page_s)
+    reciter = await session.get(Reciter, rid)
+    if reciter is None:
+        await callback.answer("القارئ غير متاح.", show_alert=True)
+        return
+    numbers = available_surahs(reciter.slug)
+    total_pages = max(1, math.ceil(len(numbers) / SURAH_PAGE_SIZE))
+    page = max(0, min(page, total_pages - 1))
+    chunk_numbers = numbers[page * SURAH_PAGE_SIZE:(page + 1) * SURAH_PAGE_SIZE]
+    kb = InlineKeyboardBuilder()
+    for number in chunk_numbers:
+        s = SURAH_BY_NUMBER.get(number)
+        if s is None:
+            continue
+        kb.button(text=f"{s.number}. {s.name} ({s.ayahs} آية)", callback_data=f"q:play:{rid}:{s.number}")
+    kb.adjust(2)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"q:surahs:{rid}:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"q:surahs:{rid}:{page + 1}"))
+    kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="🔙 رجوع", callback_data=f"q:reciter:{rid}:0"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    await callback.message.edit_text(
+        f"📜 <b>سور {html.escape(reciter.name_ar)}</b>\nاختر السورة للاستماع:",
+        reply_markup=kb.as_markup(),
+    )
+
+
+async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_user, rid: int, surah_number: int) -> None:
+    reciter = await session.get(Reciter, rid)
+    info = SURAH_BY_NUMBER.get(surah_number)
+    if reciter is None or info is None:
+        await callback.answer("السورة أو القارئ غير متاح.", show_alert=True)
+        return
+    if not is_surah_available(reciter.slug, surah_number):
+        await callback.answer("هذه السورة غير متوفرة في هذا الإصدار.", show_alert=True)
+        return
+    try:
+        url = await quran_service.resolve_surah_audio(reciter, surah_number)
+    except HttpError as exc:
+        await callback.answer(f"{exc}", show_alert=True)
+        return
+    db_user.last_surah = surah_number
+    prefs = dict(db_user.settings_json or {})
+    prefs["last_reciter_id"] = rid
+    db_user.settings_json = prefs
+    await record_event(session, db_user.id, "listen", reciter.name_ar)
+
+    style = _style_label(reciter)
+    caption = f"📖 <b>سورة {info.name}</b>\n🎙️ {html.escape(reciter.name_ar)} — {style}"
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❤️ المفضلة", callback_data=f"q:fav:{rid}:{surah_number}")
+    numbers = available_surahs(reciter.slug)
+    pos = numbers.index(surah_number)
+    if pos + 1 < len(numbers):
+        kb.button(text="⏭️ السورة التالية", callback_data=f"q:play:{rid}:{numbers[pos + 1]}")
+    if pos > 0:
+        kb.button(text="⏮️ السورة السابقة", callback_data=f"q:play:{rid}:{numbers[pos - 1]}")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text="📜 قائمة السور", callback_data=f"q:surahs:{rid}:{pos // SURAH_PAGE_SIZE}"),
+           InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+    status_msg = None
+    local_path: Path | None = None
+    try:
+        size = await actions_service._head_size(url)
+        if size is not None and size > actions_service.SAFE_AUDIO_BYTES:
+            try:
+                status_msg = await callback.message.answer(
+                    "⏳ التلاوة كاملة وطويلة الحجم — جارٍ تجهيزها وإرسالها، انتظر لحظات…"
+                )
+            except Exception:  # noqa: BLE001
+                status_msg = None
+        source, local_path, _compressed = await actions_service.prepare_audio_source(url)
+        audio_input = (
+            FSInputFile(str(source), filename=f"surah_{surah_number}_{reciter.slug}.mp3")
+            if isinstance(source, Path)
+            else source
+        )
+        await callback.message.answer_audio(
+            audio=audio_input,
+            title=f"سورة {info.name}",
+            performer=reciter.name_ar,
+            caption=caption,
+            reply_markup=kb.as_markup(),
+        )
+        await callback.answer()
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed to send surah audio reciter=%s surah=%s", reciter.slug, surah_number)
+        await callback.answer("تعذّر إرسال الملف الصوتي، حاول مرة أخرى.", show_alert=True)
+    finally:
+        actions_service._cleanup_local(local_path)
+        if status_msg is not None:
+            try:
+                await status_msg.delete()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@router.callback_query(F.data.startswith("q:play:"))
+async def quran_play(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    _, _, rid, surah_s = callback.data.split(":")
+    await _send_surah_audio(callback, session, db_user, int(rid), int(surah_s))
+
+
+@router.callback_query(F.data.startswith("q:fav:"))
+async def quran_fav_surah(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    _, _, rid, surah_s = callback.data.split(":")
+    rid, surah_number = int(rid), int(surah_s)
+    info = SURAH_BY_NUMBER.get(surah_number)
+    reciter = await session.get(Reciter, rid)
+    if info is None or reciter is None:
+        await callback.answer("غير متاح.", show_alert=True)
+        return
+    item_id = f"{rid}:{surah_number}"
+    fav = (
+        await session.execute(
+            select(Favorite).where(
+                Favorite.user_id == db_user.id,
+                Favorite.item_type == "surah",
+                Favorite.item_id == item_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if fav:
+        await session.delete(fav)
+        await callback.answer("أُزيلت من المفضلة.")
+    else:
+        session.add(Favorite(
+            user_id=db_user.id,
+            item_type="surah",
+            item_id=item_id,
+            title=f"سورة {info.name} — {reciter.name_ar}",
+            meta={"reciter_id": rid, "surah": surah_number},
+        ))
+        await callback.answer("أُضيفت إلى المفضلة ❤️")
+
+
+@router.callback_query(F.data == "q:last")
+async def quran_last(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    info = SURAH_BY_NUMBER.get(db_user.last_surah or 1)
+    prefs = db_user.settings_json or {}
+    rid = prefs.get("last_reciter_id")
+    reciter = await session.get(Reciter, rid) if rid else None
+    if reciter is None:
+        reciter = (
+            await session.execute(
+                select(Reciter).where(Reciter.is_active.is_(True)).order_by(Reciter.sort_order).limit(1)
+            )
+        ).scalar_one_or_none()
+    kb = InlineKeyboardBuilder()
+    if reciter and info:
+        kb.button(text=f"▶️ متابعة سورة {info.name}", callback_data=f"q:play:{reciter.id}:{info.number}")
+        text = (
+            f"⏯️ <b>آخر استماع</b>\n\n"
+            f"السورة: سورة {info.name}\n"
+            f"القارئ: {html.escape(reciter.name_ar)}"
+        )
+    else:
+        text = "لم تستمع إلى شيء بعد. اختر قارئًا للبدء."
+    kb.row(*nav_kb("m:quran"))
+    await callback.message.edit_text(text, reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data == "q:search_reciter")
+async def quran_search_reciter_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.set_state(QuranStates.search_reciter)
+    await callback.message.edit_text(
+        "🔎 اكتب اسم القارئ الذي تبحث عنه (مثال: الحصري، المنشاوي، العفاسي):",
+        reply_markup=back_home("m:quran"),
+    )
+
+
+@router.message(QuranStates.search_reciter, F.text)
+async def quran_search_reciter_do(message: Message, session: AsyncSession, state: FSMContext) -> None:
+    await state.clear()
+    query = message.text.strip()
+    rows = (
+        await session.execute(
+            select(Reciter)
+            .where(
+                Reciter.is_active.is_(True),
+                or_(Reciter.name_ar.ilike(f"%{query}%"), Reciter.name_en.ilike(f"%{query}%")),
+            )
+            .order_by(Reciter.sort_order)
+            .limit(10)
+        )
+    ).scalars().all()
+    if not rows:
+        await message.answer("لم أجد قارئًا بهذا الاسم. جرّب كتابة جزء من الاسم.", reply_markup=back_home("m:quran"))
+        return
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:reciter:{r.id}:0")
+    kb.adjust(1)
+    kb.row(*nav_kb("m:quran"))
+    await message.answer(f"نتائج البحث عن «{html.escape(query)}»:", reply_markup=kb.as_markup())
+
+
+@router.callback_query(F.data == "q:search_surah")
+async def quran_search_surah_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.set_state(QuranStates.search_surah)
+    await callback.message.edit_text(
+        "🔎 اكتب اسم السورة أو رقمها (مثال: الكهف، 18):",
+        reply_markup=back_home("m:quran"),
+    )
+
+
+@router.message(QuranStates.search_surah, F.text)
+async def quran_search_surah_do(message: Message, session: AsyncSession) -> None:
+    query = message.text.strip()
+    results = quran_service.search_surahs(query)
+    if not results:
+        await message.answer("لم أجد سورة بهذا الاسم أو الرقم.", reply_markup=back_home("m:quran"))
+        return
+    kb = InlineKeyboardBuilder()
+    reciters = (
+        await session.execute(
+            select(Reciter).where(Reciter.is_active.is_(True)).order_by(Reciter.sort_order).limit(8)
+        )
+    ).scalars().all()
+    text_lines = ["🔎 <b>نتائج البحث</b>"]
+    for s in results[:5]:
+        text_lines.append(f"• سورة {s.name} — {s.ayahs} آية ({s.revelation})")
+    for s in results[:1]:
+        text_lines.append("\nاختر قارئًا للاستماع:")
+        for r in reciters:
+            kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:play:{r.id}:{s.number}")
+    kb.adjust(2)
+    kb.row(*nav_kb("m:quran"))
+    await message.answer("\n".join(text_lines), reply_markup=kb.as_markup())

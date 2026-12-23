@@ -1,0 +1,149 @@
+"""نقطة تشغيل البوت: تسجيل الوسائط، المسارات، العمال الخلفيين، التشغيل بـ Polling أو Webhook."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand
+
+from bot.config.settings import get_settings
+from bot.database.db import close_db, get_session_factory, init_db
+from bot.handlers import build_root_router
+from bot.middleware.app import AppMiddleware
+from bot.middleware.state_clear import ClearStateMiddleware
+from bot.scheduler.broadcasts import broadcast_loop
+from bot.scheduler.inspirations import inspiration_loop
+from bot.scheduler.notifications import notification_loop
+from bot.services.seed_service import seed_all
+
+logger = logging.getLogger(__name__)
+
+COMMANDS = [
+    BotCommand(command="start", description="القائمة الرئيسية"),
+    BotCommand(command="menu", description="فتح القائمة الرئيسية"),
+    BotCommand(command="ai", description="المساعد الذكي رفيق مجلس القراء"),
+    BotCommand(command="cancel", description="إلغاء العملية الحالية"),
+    BotCommand(command="help", description="المساعدة"),
+]
+
+
+def create_bot() -> Bot:
+    settings = get_settings()
+    return Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+
+def create_dispatcher() -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.update.outer_middleware(AppMiddleware())
+    dp.callback_query.outer_middleware(ClearStateMiddleware())
+    dp.include_router(build_root_router())
+    return dp
+
+
+async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
+    await init_db()
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        counts = await seed_all(session)
+    logger.info("Seed completed: %s", counts)
+    try:
+        await bot.set_my_commands(COMMANDS)
+    except Exception as exc:
+        logger.warning("Failed to set bot commands: %s", exc)
+    background_tasks.append(asyncio.create_task(notification_loop(bot, session_factory), name="notifications"))
+    background_tasks.append(asyncio.create_task(inspiration_loop(bot, session_factory), name="inspirations"))
+    background_tasks.append(asyncio.create_task(broadcast_loop(bot, session_factory), name="broadcasts"))
+
+
+async def on_shutdown(background_tasks: list[asyncio.Task]) -> None:
+    for task in background_tasks:
+        task.cancel()
+    for task in background_tasks:
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    await close_db()
+
+
+def _run_webhook(bot: Bot, dp: Dispatcher, background_tasks: list[asyncio.Task]) -> None:
+    from aiohttp import web
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    settings = get_settings()
+    if not settings.webhook_base_url:
+        raise RuntimeError("WEBHOOK_ENABLED=true يتطلب ضبط WEBHOOK_BASE_URL")
+
+    async def _startup(app: web.Application):
+        await on_startup(bot, background_tasks)
+        await bot.set_webhook(
+            url=f"{settings.webhook_base_url.rstrip('/')}{settings.webhook_path}",
+            secret_token=settings.webhook_secret or None,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+
+    async def _cleanup(app: web.Application):
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+        except Exception:
+            pass
+        await on_shutdown(background_tasks)
+        await bot.session.close()
+
+    app = web.Application()
+    app.on_startup.append(_startup)
+    app.on_cleanup.append(_cleanup)
+    handler = SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=settings.webhook_secret or None,
+    )
+    handler.register(app, path=settings.webhook_path)
+    setup_application(app, dp, bot=bot)
+    web.run_app(app, host=settings.webhook_host, port=settings.webhook_port)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    settings = get_settings()
+    if not settings.bot_token:
+        print("ERROR: BOT_TOKEN is not set. Copy .env.example to .env and fill BOT_TOKEN from @BotFather.")
+        sys.exit(1)
+    if settings.owner_id <= 0:
+        logger.warning("OWNER_ID is not set — owner panel will be unavailable to everyone.")
+
+    bot = create_bot()
+    dp = create_dispatcher()
+    background_tasks: list[asyncio.Task] = []
+
+    if settings.webhook_enabled:
+        _run_webhook(bot, dp, background_tasks)
+        return
+
+    async def _polling_main() -> None:
+        await on_startup(bot, background_tasks)
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        finally:
+            await on_shutdown(background_tasks)
+            await bot.session.close()
+
+    try:
+        asyncio.run(_polling_main())
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Bot stopped.")
+
+
+if __name__ == "__main__":
+    main()

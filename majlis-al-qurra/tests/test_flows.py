@@ -1,0 +1,340 @@
+"""اختبارات تدفق حقيقية عبر Dispatcher مع جلسة Bot وهمية (بدون شبكة) وSQLite مؤقتة."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SendPhoto
+from aiogram.types import CallbackQuery, Chat, Message, Update, User as TgUser
+
+from bot.config.settings import get_settings
+from bot.security.rate_limit import limiter
+
+
+class FakeSession:
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, bot, method, timeout=None):
+        return await self.make_request(bot, method, timeout=timeout)
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        name = type(method).__name__
+        if name == "GetMe":
+            return TgUser(id=999999, is_bot=True, first_name="MajlisBot", username="majlis_test_bot")
+        if name in ("AnswerCallbackQuery", "SendChatAction", "SetMyCommands", "DeleteWebhook"):
+            return True
+        if name in ("SendMessage", "EditMessageText", "SendPhoto"):
+            chat_id = method.chat_id
+            return Message(
+                message_id=100 + len(self.calls),
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=int(chat_id), type="private"),
+                text=getattr(method, "text", None) or getattr(method, "caption", None),
+            )
+        return True
+
+    async def close(self):
+        return None
+
+
+def _message_update(user_id: int, text: str, update_id: int = 1) -> Update:
+    return Update(
+        update_id=update_id,
+        message=Message(
+            message_id=10,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user_id, type="private"),
+            from_user=TgUser(id=user_id, is_bot=False, first_name="أحمد", username="ahmed"),
+            text=text,
+        ),
+    )
+
+
+def _callback_update(user_id: int, data: str, update_id: int = 2) -> Update:
+    return Update(
+        update_id=update_id,
+        callback_query=CallbackQuery(
+            id="cb-1",
+            from_user=TgUser(id=user_id, is_bot=False, first_name="أحمد", username="ahmed"),
+            chat_instance="ci",
+            data=data,
+            message=Message(
+                message_id=11,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=user_id, type="private"),
+                text="old",
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+def bot():
+    return Bot(
+        token="123456:TESTTOKEN",
+        session=FakeSession(),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+
+_SHARED_DP = None
+
+
+@pytest.fixture(scope="module")
+def shared_dp():
+    global _SHARED_DP
+    if _SHARED_DP is None:
+        from bot.main import create_dispatcher
+        _SHARED_DP = create_dispatcher()
+    return _SHARED_DP
+
+
+@pytest.fixture
+def dp(monkeypatch, session_factory, bot, shared_dp):
+    monkeypatch.setenv("OWNER_ID", "7001")
+    monkeypatch.setenv("BOT_TOKEN", "123456:TESTTOKEN")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    get_settings.cache_clear()
+    import bot.middleware.app as app_mw
+    monkeypatch.setattr(app_mw, "get_session_factory", lambda: session_factory)
+    limiter.reset(7001)
+    limiter.reset(8001)
+    return shared_dp
+
+
+async def _seed(session_factory):
+    from bot.services.seed_service import seed_all
+    async with session_factory() as s:
+        await seed_all(s)
+
+
+async def test_start_creates_user_and_shows_menu(dp, bot, session_factory):
+    await dp.feed_update(bot, _message_update(8001, "/start"))
+    from sqlalchemy import select
+    from bot.database.models import User
+    async with session_factory() as s:
+        u = (await s.execute(select(User).where(User.id == 8001))).scalar_one()
+        assert u.first_name == "أحمد"
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    assert sends
+    markup = sends[-1].reply_markup
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    assert any("القرآن الكريم" in x for x in labels)
+    assert any("المصحف الشريف" in x for x in labels)
+    assert any("حسابي وإعداداتي" in x for x in labels)
+    # non-owner doesn't see owner panel
+    assert not any("لوحة المالك" in x for x in labels)
+
+
+async def test_owner_sees_owner_panel_button(dp, bot):
+    await dp.feed_update(bot, _message_update(7001, "/start"))
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    labels = [b.text for row in sends[-1].reply_markup.inline_keyboard for b in row]
+    assert any("لوحة المالك" in x for x in labels)
+
+
+async def test_sections_open_without_errors(dp, bot, session_factory):
+    await _seed(session_factory)
+    for cb in ["m:quran", "m:mushaf", "m:adhkar", "m:hadith", "m:haram",
+               "m:tasbih", "m:library", "m:community", "m:favorites", "m:account"]:
+        bot.session.calls.clear()
+        await dp.feed_update(bot, _callback_update(8001, cb))
+        edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+        assert edits, f"no edit_text produced for {cb}"
+        assert edits[-1].text and len(edits[-1].text) > 10
+
+
+async def test_quran_reciters_list_and_search_prompt(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:reciters:0"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "القراء" in edits[-1].text
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:search_reciter"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "اكتب" in edits[-1].text
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8001, "العفاسي", update_id=3))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "العفاسي" in sends[-1].text
+
+
+async def test_quran_minshawi_hub_lists_four_versions(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:minshawi"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "المنشاوي" in edits[-1].text
+    cbs = [
+        b.callback_data
+        for row in edits[-1].reply_markup.inline_keyboard
+        for b in row
+        if b.callback_data and b.callback_data.startswith("q:reciter:")
+    ]
+    assert len(set(cbs)) == 4
+
+
+async def test_any_text_message_goes_to_ai(dp, bot, monkeypatch):
+    async def fake_ask(session, user_id, prompt, **kwargs):
+        assert prompt == "ما معنى الصبر؟"
+        return "الصبر هو حبس النفس عن الجزع.", None
+
+    monkeypatch.setattr("bot.handlers.assistant.ask", fake_ask)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8001, "ما معنى الصبر؟", update_id=9))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "الصبر" in sends[-1].text
+
+
+async def test_adhkar_category_and_counter(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "ad:cats:0"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "الأذكار" in edits[-1].text
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "ad:cat:morning:0"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "الصباح" in edits[-1].text
+    # extract first dhikr callback from keyboard
+    markup = edits[-1].reply_markup
+    dhikr_cb = None
+    for row in markup.inline_keyboard:
+        for b in row:
+            if b.callback_data and b.callback_data.startswith("ad:dhikr:"):
+                dhikr_cb = b.callback_data
+                break
+        if dhikr_cb:
+            break
+    assert dhikr_cb
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, dhikr_cb))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    inc_cb = next(
+        b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row
+        if b.callback_data and b.callback_data.startswith("ad:inc:")
+    )
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, inc_cb))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and any("1" in (a.text or "") for a in answers)
+
+
+async def test_non_owner_cannot_open_admin_panel(dp, bot):
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "adm:home"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert not edits
+    assert answers and answers[-1].show_alert is True
+
+
+async def test_owner_admin_panel_and_stats(dp, bot):
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "adm:home"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "لوحة المالك" in edits[-1].text
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "adm:stats"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "إحصائيات" in edits[-1].text
+
+
+async def test_blocked_user_gets_ban_message(dp, bot, session_factory):
+    from sqlalchemy import update
+    from bot.database.models import User
+    await dp.feed_update(bot, _message_update(8002, "/start"))
+    async with session_factory() as s:
+        await s.execute(update(User).where(User.id == 8002).values(is_banned=True, ban_reason="اختبار"))
+        await s.commit()
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8002, "/start", update_id=5))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "محظور" in sends[-1].text
+
+
+async def test_tasbih_increment_persists(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import TasbihCounter
+    await dp.feed_update(bot, _callback_update(8001, "m:tasbih"))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "tb:inc"))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert any((a.text or "").startswith("📿") for a in answers)
+    async with session_factory() as s:
+        c = (await s.execute(select(TasbihCounter).where(TasbihCounter.user_id == 8001, TasbihCounter.key == "subhanallah"))).scalar_one()
+        assert c.count == 1 and c.total_count == 1
+
+
+async def test_khatma_start_and_progress(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import Khatma
+    await dp.feed_update(bot, _callback_update(8001, "ms:khatma:start"))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "ms:khatma:inc"))
+    async with session_factory() as s:
+        k = (await s.execute(select(Khatma).where(Khatma.user_id == 8001, Khatma.is_active.is_(True)))).scalar_one()
+        assert k.current_page == 1
+        assert k.daily_target >= 1
+
+
+async def test_account_delete_removes_user_data(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import User
+    await dp.feed_update(bot, _message_update(8003, "/start"))
+    await dp.feed_update(bot, _callback_update(8003, "ac:del_confirm"))
+    await dp.feed_update(bot, _callback_update(8003, "ac:del_yes"))
+    async with session_factory() as s:
+        u = (await s.execute(select(User).where(User.id == 8003))).scalar_one_or_none()
+        assert u is None
+
+
+async def test_owner_adds_dhikr_via_wizard(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import Dhikr
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "adm:content:dhikr"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    cat_cb = next(
+        b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row
+        if b.callback_data and b.callback_data.startswith("adm:dcat:")
+    )
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, cat_cb))
+    for text in ["سبحان الله وبحمده", "رواه البخاري", "100", "ذكر عظيم"]:
+        await dp.feed_update(bot, _message_update(7001, text, update_id=20))
+    async with session_factory() as s:
+        d = (await s.execute(select(Dhikr).where(Dhikr.text == "سبحان الله وبحمده"))).scalar_one_or_none()
+        assert d is not None
+        assert d.repeat_count == 100
+        assert d.source == "رواه البخاري"
+
+
+async def test_owner_ban_and_unban_user(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import User
+    await dp.feed_update(bot, _message_update(8004, "/start"))
+    await dp.feed_update(bot, _callback_update(7001, "adm:user:ban_yes:8004"))
+    async with session_factory() as s:
+        u = (await s.execute(select(User).where(User.id == 8004))).scalar_one()
+        assert u.is_banned is True
+    await dp.feed_update(bot, _callback_update(7001, "adm:user:unban_yes:8004"))
+    async with session_factory() as s:
+        s.expire_all()
+        u = (await s.execute(select(User).where(User.id == 8004))).scalar_one()
+        assert u.is_banned is False
+
+
+async def test_owner_protected_from_admin_removal(dp, bot, session_factory):
+    from bot.handlers.admin import admins as admins_mod
+    await dp.feed_update(bot, _callback_update(7001, "adm:admins:rm:7001"))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert any("محمي" in (a.text or "") for a in answers)
