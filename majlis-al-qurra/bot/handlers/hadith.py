@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.content.seed_hadith import HADITH_BOOKS
 from bot.database.models import Favorite, Hadith
 from bot.keyboards.common import back_home, nav_kb
+from bot.services.arabic_search import normalize_arabic, normalized_column
 from bot.services.stats_service import record_event
 
 router = Router(name="hadith")
@@ -214,14 +215,27 @@ async def hadith_share(callback: CallbackQuery, session: AsyncSession) -> None:
 @router.callback_query(F.data == "h:today")
 async def hadith_today(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     await callback.answer()
-    rows = (
-        await session.execute(select(Hadith).where(Hadith.is_active.is_(True)).order_by(Hadith.id))
-    ).scalars().all()
-    if not rows:
+    # لا نحمّل الجدول كله في الذاكرة: عدّ ثم صف واحد بالإزاحة (المكتبة 41 ألف حديث)
+    total = (
+        await session.execute(select(func.count(Hadith.id)).where(Hadith.is_active.is_(True)))
+    ).scalar_one()
+    if not total:
         await callback.message.edit_text("لا توجد أحاديث متاحة حاليًا.", reply_markup=back_home("m:hadith"))
         return
     day_index = (datetime.now(timezone.utc).date() - datetime(2024, 1, 1).date()).days
-    h = rows[day_index % len(rows)]
+    offset = day_index % total
+    h = (
+        await session.execute(
+            select(Hadith)
+            .where(Hadith.is_active.is_(True))
+            .order_by(Hadith.id)
+            .offset(offset)
+            .limit(1)
+        )
+    ).scalars().first()
+    if h is None:
+        await callback.message.edit_text("لا توجد أحاديث متاحة حاليًا.", reply_markup=back_home("m:hadith"))
+        return
     await _send_hadith_item(callback.message, session, db_user, h.id, edit=True)
 
 
@@ -257,14 +271,17 @@ async def hadith_search_start(callback: CallbackQuery, state: FSMContext) -> Non
 async def hadith_search_do(message: Message, session: AsyncSession, state: FSMContext) -> None:
     await state.clear()
     query = message.text.strip()
+    # النصوص المخزّنة مشكَّلة (حَدَّثَنَا…)، والمستخدم يكتب بلا تشكيل، فنقارن بعد
+    # إزالة التشكيل من الطرفين. لا نحمّل أكثر من عشر نتائج مهما كان حجم المكتبة.
+    needle = normalize_arabic(query)
     rows = (
         await session.execute(
             select(Hadith).where(
                 Hadith.is_active.is_(True),
                 or_(
-                    Hadith.text.ilike(f"%{query}%"),
-                    Hadith.narrator.ilike(f"%{query}%"),
-                    Hadith.book.ilike(f"%{query}%"),
+                    normalized_column(Hadith.text).like(f"%{needle}%"),
+                    normalized_column(Hadith.narrator).like(f"%{needle}%"),
+                    normalized_column(Hadith.book).like(f"%{needle}%"),
                 ),
             ).order_by(Hadith.id).limit(10)
         )

@@ -19,6 +19,7 @@ from bot.middleware.state_clear import ClearStateMiddleware
 from bot.scheduler.broadcasts import broadcast_loop
 from bot.scheduler.inspirations import inspiration_loop
 from bot.scheduler.notifications import notification_loop
+from bot.services.hadith_bootstrap import ensure_hadith_library
 from bot.services.seed_service import seed_all
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
         await bot.set_my_commands(COMMANDS)
     except Exception as exc:
         logger.warning("Failed to set bot commands: %s", exc)
+    # استيراد الكتب التسعة في الخلفية: البوت يبدأ الرد فورًا، والأحاديث تصل تدريجيًا
+    background_tasks.append(asyncio.create_task(ensure_hadith_library(session_factory), name="hadith_import"))
     background_tasks.append(asyncio.create_task(notification_loop(bot, session_factory), name="notifications"))
     background_tasks.append(asyncio.create_task(inspiration_loop(bot, session_factory), name="inspirations"))
     background_tasks.append(asyncio.create_task(broadcast_loop(bot, session_factory), name="broadcasts"))

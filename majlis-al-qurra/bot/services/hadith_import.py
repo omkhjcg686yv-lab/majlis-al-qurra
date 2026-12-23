@@ -89,9 +89,12 @@ async def import_kutub_tisaa(
     pending: list[dict] = []
 
     async def flush() -> None:
+        # كل دفعة تُثبَّت فورًا: معاملات قصيرة لا تحجب كتابات البوت، والاستيراد
+        # يستأنف من حيث توقّف إن انقطع في منتصفه.
         nonlocal pending
         if pending:
             await session.execute(insert(Hadith), pending)
+            await session.commit()
             pending = []
 
     for item in KUTUB_TISAA:

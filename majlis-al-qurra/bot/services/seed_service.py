@@ -5,14 +5,15 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.content.seed_adhkar import ADHKAR, DHIKR_CATEGORIES
+from bot.content.seed_books import BOOKS
 from bot.content.seed_hadith import HADITHS
 from bot.content.seed_haram import HARAM_VIDEOS
 from bot.content.seed_reciters import RECITERS
-from bot.database.models import Dhikr, DhikrCategory, Hadith, HaramMedia, Reciter
+from bot.database.models import Book, Dhikr, DhikrCategory, Hadith, HaramMedia, Reciter
 
 
 async def seed_all(session: AsyncSession) -> dict[str, int]:
-    counts = {"categories": 0, "adhkar": 0, "hadiths": 0, "reciters": 0, "haram": 0}
+    counts = {"categories": 0, "adhkar": 0, "hadiths": 0, "reciters": 0, "haram": 0, "books": 0}
 
     existing_categories = (await session.execute(select(func.count(DhikrCategory.id)))).scalar_one()
     if existing_categories == 0:
@@ -96,6 +97,19 @@ async def seed_all(session: AsyncSession) -> dict[str, int]:
         session.add(row)
         existing_haram[row.url] = row
         counts["haram"] += 1
+
+    # مكتبة الكتب والمواد: لا تُكرَّر بحسب (العنوان، المؤلف)
+    existing_books = {
+        (row.title, row.author or "")
+        for row in (await session.execute(select(Book))).scalars().all()
+    }
+    for item in BOOKS:
+        key = (item["title"], item.get("author", ""))
+        if key in existing_books:
+            continue
+        session.add(Book(**item))
+        existing_books.add(key)
+        counts["books"] += 1
 
     await session.commit()
     return counts

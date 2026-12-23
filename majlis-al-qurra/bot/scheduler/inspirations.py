@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.content.extras import HISN_DUAS, SHORT_DUAS
@@ -132,10 +132,23 @@ async def build_dhikr(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup]
 
 
 async def build_hadith(session: AsyncSession) -> tuple[str, InlineKeyboardMarkup] | None:
-    rows = (await session.execute(select(Hadith).where(Hadith.is_active.is_(True)))).scalars().all()
-    if not rows:
+    # المكتبة تحتوي أكثر من 40 ألف حديث: نختار صفًا واحدًا بالإزاحة بدل تحميل الجدول
+    total = (
+        await session.execute(select(func.count(Hadith.id)).where(Hadith.is_active.is_(True)))
+    ).scalar_one()
+    if not total:
         return None
-    item = random.choice(rows)
+    item = (
+        await session.execute(
+            select(Hadith)
+            .where(Hadith.is_active.is_(True))
+            .order_by(Hadith.id)
+            .offset(random.randrange(total))
+            .limit(1)
+        )
+    ).scalars().first()
+    if item is None:
+        return None
     text = f"📜 <b>حديث شريف</b>\n\n«{html.escape(item.text)}»"
     if item.narrator:
         text += f"\n\n👤 {html.escape(item.narrator)}"
