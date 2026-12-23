@@ -9,6 +9,7 @@ from bot.security.permissions import is_owner
 SECTIONS: list[tuple[str, str, str]] = [
     ("quran", "📖 القرآن الكريم", "m:quran"),
     ("mushaf", "📚 المصحف الشريف", "m:mushaf"),
+    ("radio", "📻 إذاعة القرآن", "m:radio"),
     ("adhkar", "🌙 الأذكار والورد اليومي", "m:adhkar"),
     ("hadith", "📜 الحديث الشريف", "m:hadith"),
     ("haram", "🕋 الحرم المكي", "m:haram"),

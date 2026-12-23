@@ -140,7 +140,7 @@ async def test_owner_sees_owner_panel_button(dp, bot):
 
 async def test_sections_open_without_errors(dp, bot, session_factory):
     await _seed(session_factory)
-    for cb in ["m:quran", "m:mushaf", "m:adhkar", "m:hadith", "m:haram",
+    for cb in ["m:quran", "m:mushaf", "m:radio", "m:adhkar", "m:hadith", "m:haram",
                "m:tasbih", "m:library", "m:community", "m:favorites", "m:account"]:
         bot.session.calls.clear()
         await dp.feed_update(bot, _callback_update(8001, cb))
@@ -386,3 +386,47 @@ async def test_concurrent_new_user_insert_recovers_existing_row(dp, bot, session
     assert rows[0].username == "ahmed"
     sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
     assert sends, "التحديث يجب أن يصل إلى المعالج بعد استرداد الصف"
+
+
+async def test_radio_lists_all_stations(dp, bot):
+    """قسم الإذاعة يعرض كل المحطات كأزرار."""
+    from bot.content.radio_stations import STATIONS
+
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=90))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "m:radio", update_id=91))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "إذاعة" in edits[-1].text
+    markup = edits[-1].reply_markup
+    labels = [b.text for row in markup.inline_keyboard for b in row]
+    datas = [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+    for station in STATIONS:
+        assert any(station.name in label for label in labels), station.key
+        assert f"rd:st:{station.key}" in datas, station.key
+    assert "menu:main" in datas
+
+
+async def test_radio_station_card_has_play_url_button(dp, bot):
+    """اختيار محطة يعرض اسمها ورابط تشغيل فعلي."""
+    from bot.content.radio_stations import STATION_BY_KEY
+
+    station = STATION_BY_KEY["cairo"]
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=92))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"rd:st:{station.key}", update_id=93))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    text = edits[-1].text or ""
+    assert station.name in text
+    assert station.region in text
+    urls = [b.url for row in edits[-1].reply_markup.inline_keyboard for b in row if b.url]
+    assert urls == [station.url]
+
+
+async def test_radio_unknown_station_is_handled(dp, bot):
+    """مفتاح محطة غير معروف لا يرفع استثناء، بل ينبّه المستخدم."""
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=94))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "rd:st:does-not-exist", update_id=95))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and answers[-1].show_alert
