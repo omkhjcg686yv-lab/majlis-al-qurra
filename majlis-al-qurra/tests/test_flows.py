@@ -7,7 +7,13 @@ import pytest
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SendPhoto
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    EditMessageText,
+    SendAudio,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import CallbackQuery, Chat, Message, Update, User as TgUser
 
 from bot.config.settings import get_settings
@@ -30,12 +36,13 @@ class FakeSession:
             return True
         if name in ("SendMessage", "EditMessageText", "SendPhoto"):
             chat_id = method.chat_id
+            # الرسائل الحقيقية مرتبطة بالبوت، ومنها يأتي حذف رسالة الحالة
             return Message(
                 message_id=100 + len(self.calls),
                 date=datetime.now(timezone.utc),
                 chat=Chat(id=int(chat_id), type="private"),
                 text=getattr(method, "text", None) or getattr(method, "caption", None),
-            )
+            ).as_(bot)
         return True
 
     async def close(self):
@@ -542,9 +549,11 @@ async def test_quran_long_surah_failure_tells_the_user_why(dp, bot, session_fact
     await dp.feed_update(bot, _callback_update(8001, f"q:play:{rid}:2"))
     sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
     assert any("جارٍ تجهيزها" in (m.text or "") for m in sends)
+    # الـ callback يُجاب مرة واحدة قبل التجهيز الطويل، فلا يمكن إظهار تنبيه بعده،
+    # فيصل السبب كرسالة في المحادثة يقرأها المستخدم بدل تنبيه يضيع.
     answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
-    assert answers and answers[-1].show_alert
-    assert "50 ميجابايت" in (answers[-1].text or "")
+    assert len(answers) == 1 and not answers[0].show_alert
+    assert any("50 ميجابايت" in (m.text or "") for m in sends)
 
 
 async def _enable_ads(session_factory, enabled=True, text="مكتبة النور — مصاحف وهدايا"):
@@ -746,3 +755,520 @@ async def test_owner_can_grant_points_to_a_user(dp, bot, session_factory):
             await s.execute(select(PointsEntry).where(PointsEntry.user_id == 8020))
         ).scalars().first()
         assert entry is not None and entry.reason == "grant" and entry.delta == 150
+
+
+async def test_minshawi_hub_offers_the_mahafil_section(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:minshawi"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert "q:mahafil:minshawi:0" in callbacks
+    assert "محافل" in edits[-1].text
+
+
+def _audio_update(user_id: int, file_id: str, unique_id: str, caption: str | None = None,
+                  file_name: str | None = None, update_id: int = 200) -> Update:
+    from aiogram.types import Audio
+    return Update(
+        update_id=update_id,
+        message=Message(
+            message_id=50,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user_id, type="private"),
+            from_user=TgUser(id=user_id, is_bot=False, first_name="عمر"),
+            audio=Audio(
+                file_id=file_id,
+                file_unique_id=unique_id,
+                duration=90,
+                file_name=file_name,
+            ),
+            caption=caption,
+        ),
+    )
+
+
+async def test_owner_imports_audio_and_it_appears_in_the_section(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _audio_update(7001, "FILE-1", "UNIQ-1", caption="سورة يوسف كاملة"))
+    from bot.handlers import mahafil as mahafil_handlers
+    await mahafil_handlers.flush_batch(7001)
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "أُضيف" in (sends[-1].text or "")
+    from sqlalchemy import select as _select
+    from bot.database.models import MahfilRecording as _MR
+    async with session_factory() as _s:
+        row = (await _s.execute(_select(_MR))).scalar_one()
+    assert "سورة يوسف" in row.title
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=201))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "عدد المحافل" in edits[-1].text
+    play = [
+        b.callback_data
+        for row in edits[-1].reply_markup.inline_keyboard
+        for b in row
+        if (b.callback_data or "").startswith("q:mahfil:play:")
+    ]
+    assert len(play) == 1
+
+
+async def test_non_owner_import_is_refused(dp, bot, session_factory):
+    from sqlalchemy import func, select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _audio_update(8001, "FILE-2", "UNIQ-2", caption="سورة يوسف"))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "للمالك" in (sends[-1].text or "")
+    async with session_factory() as s:
+        total = (await s.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+    assert total == 0
+
+
+async def test_repeat_import_reports_known_without_duplicating(dp, bot, session_factory):
+    from sqlalchemy import func, select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    from bot.handlers import mahafil as mahafil_handlers
+    await dp.feed_update(bot, _audio_update(7001, "FILE-3", "UNIQ-3", caption="سورة يوسف"))
+    await mahafil_handlers.flush_batch(7001)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _audio_update(7001, "FILE-3b", "UNIQ-3", caption="سورة يوسف", update_id=202))
+    await mahafil_handlers.flush_batch(7001)
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "موجود من قبل" in (sends[-1].text or "")
+    async with session_factory() as s:
+        total = (await s.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+    assert total == 1
+
+
+async def _add_recordings(session_factory, count: int) -> None:
+    from bot.database.models import MahfilRecording
+    async with session_factory() as s:
+        for i in range(count):
+            s.add(MahfilRecording(
+                file_unique_id=f"P-{i}",
+                file_id=f"PF-{i}",
+                title=f"تلاوة رقم {i + 1}",
+                media_kind="audio",
+            ))
+        await s.commit()
+
+
+async def test_mahafil_pagination_shows_six_per_page(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 8)
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=203))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    play = [b for row in edits[-1].reply_markup.inline_keyboard for b in row
+            if (b.callback_data or "").startswith("q:mahfil:play:")]
+    assert len(play) == 6
+    assert "1/2" in edits[-1].text
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:1", update_id=204))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    play = [b for row in edits[-1].reply_markup.inline_keyboard for b in row
+            if (b.callback_data or "").startswith("q:mahfil:play:")]
+    assert len(play) == 2
+
+
+async def test_mahfil_play_sends_the_stored_reference(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 1)
+    from bot.database.models import MahfilRecording
+    async with session_factory() as s:
+        row = (await s.execute(__import__("sqlalchemy").select(MahfilRecording))).scalar_one()
+        rid = row.id
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, f"q:mahfil:play:{rid}", update_id=205))
+    sends = [c for c in bot.session.calls if isinstance(c, SendAudio)]
+    assert sends and sends[-1].audio == "PF-0"
+
+
+class _RejectingAudioSession(FakeSession):
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, SendAudio):
+            from aiogram.exceptions import TelegramBadRequest
+            self.calls.append(method)
+            raise TelegramBadRequest(method=method, message="Bad Request: wrong file identifier")
+        return await super().make_request(bot, method, timeout=timeout)
+
+
+async def test_rejected_reference_is_marked_for_reimport(dp, session_factory):
+    from aiogram import Bot
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 1)
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalar_one()
+        rid = row.id
+    abot = Bot(
+        token="123456:TESTTOKEN",
+        session=_RejectingAudioSession(),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    await dp.feed_update(abot, _callback_update(7001, f"q:mahfil:play:{rid}", update_id=206))
+    sends = [c for c in abot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "أعد توجيه" in (sends[-1].text or "")
+    async with session_factory() as s:
+        row = await s.get(MahfilRecording, rid)
+        assert row.needs_reimport is True and row.file_id == ""
+
+
+async def test_owner_can_clear_mahafil(dp, bot, session_factory):
+    from sqlalchemy import func, select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 2)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:clear", update_id=207))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "سيُحذف كل المحافل" in (sends[-1].text or "")
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:clear:yes", update_id=208))
+    async with session_factory() as s:
+        total = (await s.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+    assert total == 0
+
+
+async def test_owner_exports_the_imported_recordings(dp, bot, session_factory):
+    from aiogram.methods import SendDocument
+
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 2)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "/mahfil_export", update_id=350))
+    docs = [c for c in bot.session.calls if isinstance(c, SendDocument)]
+    assert docs, "لم يُرسل ملف التصدير"
+    assert "تصدير المحافل" in (docs[-1].caption or "")
+    assert "2" in (docs[-1].caption or "")
+
+
+async def test_non_owner_cannot_export(dp, bot, session_factory):
+    from aiogram.methods import SendDocument
+
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8001, "/mahfil_export", update_id=351))
+    assert not [c for c in bot.session.calls if isinstance(c, SendDocument)]
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "للمالك" in (sends[-1].text or "")
+
+async def test_non_owner_cannot_clear_mahafil(dp, bot, session_factory):
+    from sqlalchemy import func, select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_recordings(session_factory, 1)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:mahfil:clear:yes", update_id=209))
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and "للمالك" in (answers[-1].text or "")
+    async with session_factory() as s:
+        total = (await s.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+    assert total == 1
+
+
+
+
+async def test_bulk_import_sends_one_summary_with_counts(dp, bot, session_factory):
+    from bot.handlers import mahafil as mahafil_handlers
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    for i in range(3):
+        await dp.feed_update(bot, _audio_update(7001, f"B-{i}", f"BU-{i}", caption=f"سورة يوسف {i}", update_id=300 + i))
+    await dp.feed_update(bot, _audio_update(7001, "B-0", "BU-0", caption="سورة يوسف 0", update_id=310))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends == []  # لا ردّ لكل عنصر أثناء الدفعة
+    await mahafil_handlers.flush_batch(7001)
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert len(sends) == 1, [m.text for m in sends]
+    text = sends[0].text or ""
+    assert "أُضيف: <b>3</b>" in text
+    assert "موجود من قبل: <b>1</b>" in text
+
+
+async def test_caption_is_parsed_into_surah_section_and_tags(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    caption = (
+        "١- سورة البقرة ١٨٣-١٨٩ — الأقصى ١٩٦٤\n"
+        "الشيخ محمد صديق المنشاوي\n"
+        "من مجموعة المحافل الخارجية #محافل #الأقصى\n"
+        "الحجم: ٢٥ ميجابايت"
+    )
+    await dp.feed_update(bot, _audio_update(7001, "C-1", "CU-1", caption=caption))
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalar_one()
+    assert row.surah_number == 2
+    assert (row.ayah_from, row.ayah_to) == (183, 189)
+    assert row.section == "hafalat"
+    assert "محافل" in row.hashtags
+    assert "البقرة" in row.title
+
+
+async def test_default_section_command_steers_bulk_import(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await dp.feed_update(bot, _message_update(7001, "/mahfil_section hafalat", update_id=320))
+    await dp.feed_update(bot, _audio_update(7001, "D-1", "DU-1", caption="سورة يوسف", update_id=321))
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalar_one()
+    assert row.section == "hafalat"
+
+
+async def test_unknown_default_section_is_refused(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "/mahfil_section nonsense", update_id=322))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "قسم غير معروف" in (sends[-1].text or "")
+
+
+async def test_video_import_is_stored_and_sent_by_reference(dp, bot, session_factory):
+    from aiogram.types import Video
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    update = Update(
+        update_id=330,
+        message=Message(
+            message_id=60,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=7001, type="private"),
+            from_user=TgUser(id=7001, is_bot=False, first_name="عمر"),
+            video=Video(file_id="VID-1", file_unique_id="VU-1", duration=60, width=640, height=360),
+            caption="سورة الفجر مرئية #فيديو",
+        ),
+    )
+    await dp.feed_update(bot, update)
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalar_one()
+        rid = row.id
+    assert row.media_kind == "video" and row.section == "video"
+    from aiogram.methods import SendVideo
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, f"q:mahfil:play:{rid}", update_id=331))
+    sends = [c for c in bot.session.calls if isinstance(c, SendVideo)]
+    assert sends and sends[-1].video == "VID-1"
+
+
+async def test_photo_import_is_skipped_with_a_reason(dp, bot, session_factory):
+    from aiogram.types import PhotoSize
+    from bot.handlers import mahafil as mahafil_handlers
+
+    await _seed(session_factory)
+    update = Update(
+        update_id=340,
+        message=Message(
+            message_id=61,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=7001, type="private"),
+            from_user=TgUser(id=7001, is_bot=False, first_name="عمر"),
+            photo=[PhotoSize(file_id="PH-1", file_unique_id="PU-1", width=100, height=100)],
+        ),
+    )
+    bot.session.calls.clear()
+    await dp.feed_update(bot, update)
+    await mahafil_handlers.flush_batch(7001)
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "تُخطّي" in (sends[-1].text or "")
+    assert "صور" in (sends[-1].text or "")
+
+
+# ---------------------------------------------------------------------------
+# إرسال التلاوات: إجابة الـ callback قبل التجهيز، وذاكرة file_id
+# ---------------------------------------------------------------------------
+
+async def _reciter_id(session_factory, slug: str) -> int:
+    from sqlalchemy import select
+    from bot.database.models import Reciter
+    async with session_factory() as s:
+        row = (await s.execute(select(Reciter).where(Reciter.slug == slug))).scalar_one()
+        return row.id
+
+
+def _big_audio_patches(monkeypatch):
+    """يجعل كل تلاوة تبدو أكبر من حد تيليجرام، بلا شبكة ولا ffmpeg."""
+    from bot.services import actions_service
+
+    prepared: list[str] = []
+
+    async def fake_head(url):
+        return actions_service.SAFE_AUDIO_BYTES + 1
+
+    async def fake_prepare(url):
+        prepared.append(url)
+        return "https://cdn.example/audio.mp3", None, False
+
+    monkeypatch.setattr(actions_service, "_head_size", fake_head)
+    monkeypatch.setattr(actions_service, "prepare_audio_source", fake_prepare)
+    return prepared
+
+
+async def test_surah_audio_answers_callback_before_preparing(dp, bot, session_factory, monkeypatch):
+    """الإجابة تأتي مرة واحدة وقبل الإرسال، فلا تصبح قديمة بعد دقائق ffmpeg."""
+    await _seed(session_factory)
+    rid = await _reciter_id(session_factory, "minshawi")
+    _big_audio_patches(monkeypatch)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:play:{rid}:1", update_id=95))
+    names = [type(c).__name__ for c in bot.session.calls]
+    assert "SendAudio" in names
+    assert names.count("AnswerCallbackQuery") == 1, names
+    assert names.index("AnswerCallbackQuery") < names.index("SendAudio")
+    # رسالة "جارٍ تجهيزها" تُحذف بعد الإرسال
+    assert "DeleteMessage" in names, names
+
+
+async def test_surah_audio_reuses_cached_file_id(dp, session_factory, monkeypatch):
+    """الطلب الثاني يُرسل بمعرّف الملف المحفوظ: بلا تجهيز ولا رفع."""
+    from aiogram import Bot
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+    from bot.database.models import SurahAudioCache
+
+    await _seed(session_factory)
+    rid = await _reciter_id(session_factory, "minshawi")
+    async with session_factory() as s:
+        s.add(SurahAudioCache(reciter_slug="minshawi", surah_number=1, file_id="CACHED-FILE-ID"))
+        await s.commit()
+
+    from bot.services import actions_service
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("يجب ألا يُجهَّز الصوت عند وجود معرّف محفوظ")
+
+    monkeypatch.setattr(actions_service, "_head_size", boom)
+    monkeypatch.setattr(actions_service, "prepare_audio_source", boom)
+
+    abot = Bot(
+        token="123456:TESTTOKEN",
+        session=FakeSession(),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    await dp.feed_update(abot, _callback_update(8001, f"q:play:{rid}:1", update_id=96))
+    sends = [c for c in abot.session.calls if isinstance(c, SendAudio)]
+    assert sends and sends[-1].audio == "CACHED-FILE-ID"
+
+
+class _AudioSession(FakeSession):
+    """جلسة تحاكي تيليجرام في إرسال الصوت: تعيد Message بملف، أو ترفض معرّفًا."""
+
+    def __init__(self, file_id: str = "NEW-FILE-ID", reject: str | None = None):
+        super().__init__()
+        self.file_id = file_id
+        self.reject = reject
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, SendAudio):
+            self.calls.append(method)
+            if self.reject is not None and method.audio == self.reject:
+                from aiogram.exceptions import TelegramBadRequest
+                raise TelegramBadRequest(method=method, message="Bad Request: wrong file identifier")
+            from aiogram.types import Audio
+            return Message(
+                message_id=900 + len(self.calls),
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=8001, type="private"),
+                audio=Audio(file_id=self.file_id, file_unique_id="uniq", duration=30),
+            )
+        return await super().make_request(bot, method, timeout=timeout)
+
+
+def _audio_bot(session: _AudioSession):
+    from aiogram import Bot
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+    return Bot(
+        token="123456:TESTTOKEN",
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+
+async def test_surah_audio_saves_file_id_for_the_next_request(dp, session_factory, monkeypatch):
+    from sqlalchemy import select
+    from bot.database.models import SurahAudioCache
+
+    await _seed(session_factory)
+    rid = await _reciter_id(session_factory, "minshawi")
+    _big_audio_patches(monkeypatch)
+    abot = _audio_bot(_AudioSession(file_id="FRESH-ID"))
+    await dp.feed_update(abot, _callback_update(8001, f"q:play:{rid}:1", update_id=97))
+    async with session_factory() as s:
+        row = (
+            await s.execute(
+                select(SurahAudioCache).where(
+                    SurahAudioCache.reciter_slug == "minshawi",
+                    SurahAudioCache.surah_number == 1,
+                )
+            )
+        ).scalar_one_or_none()
+    assert row is not None and row.file_id == "FRESH-ID"
+
+
+async def test_surah_audio_forgets_a_rejected_file_id(dp, session_factory, monkeypatch):
+    from sqlalchemy import select
+    from bot.database.models import SurahAudioCache
+
+    await _seed(session_factory)
+    rid = await _reciter_id(session_factory, "minshawi")
+    async with session_factory() as s:
+        s.add(SurahAudioCache(reciter_slug="minshawi", surah_number=1, file_id="STALE-ID"))
+        await s.commit()
+    prepared = _big_audio_patches(monkeypatch)
+    abot = _audio_bot(_AudioSession(file_id="FRESH-ID", reject="STALE-ID"))
+    await dp.feed_update(abot, _callback_update(8001, f"q:play:{rid}:1", update_id=98))
+    # المعرّف القديم رُفض، فجرى التجهيز من جديد وأُرسلت التلاوة فعلًا
+    assert prepared, "لم يُعد تجهيز الصوت بعد رفض المعرّف المحفوظ"
+    sends = [c for c in abot.session.calls if isinstance(c, SendAudio)]
+    assert len(sends) == 2 and sends[-1].audio != "STALE-ID"
+    async with session_factory() as s:
+        row = (
+            await s.execute(
+                select(SurahAudioCache).where(
+                    SurahAudioCache.reciter_slug == "minshawi",
+                    SurahAudioCache.surah_number == 1,
+                )
+            )
+        ).scalar_one_or_none()
+    assert row is not None and row.file_id == "FRESH-ID"
+
+
+async def test_empty_mahafil_section_explains_itself(dp, bot, session_factory):
+    """قبل أي استيراد: قسم فاضٍ برسالة واضحة، بلا خطأ ولا أدوات مالك لغيره."""
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=360))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits, "لم يُعرض قسم المحافل"
+    assert "لا توجد محافل بعد" in edits[-1].text
+    assert "وجّه" in edits[-1].text  # تلميح الاستيراد للمالك
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:mahafil:minshawi:0", update_id=361))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "لا توجد محافل بعد" in edits[-1].text
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert "q:mathil:clear" not in callbacks and "q:mahfil:clear" not in callbacks

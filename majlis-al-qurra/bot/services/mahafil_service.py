@@ -1,0 +1,388 @@
+"""استيراد محافل المالك وقراءتها.
+
+لا صوت يُحفظ عندنا: كل تسجيل يوجّهه المالك إلى البوت يعود بـ `file_id` صالح
+للبوت نفسه، فنحفظ المرجع ونعيد إرساله بلا رفع ولا حدّ حجم.
+
+التسمية التوضيحية تُقرأ ولا تُعاد صياغتها: نحفظ سطر العنوان كما هو، ونستخرج
+منه رقم السورة ونطاق الآيات والهاشتاقات، ولا نضيف مكانًا ولا تاريخًا ولا رواية.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bot.content.surahs import SURAHS
+from bot.database.models import AppSetting, MahfilRecording
+
+RECITER_TITLE = "الشيخ محمد صديق المنشاوي"
+DEFAULT_SECTION_KEY = "mahafil_default_section"
+
+# أقسام بوت المصدر كما تظهر في قائمته
+SECTIONS: dict[str, str] = {
+    "murattal": "المصحف المرتل",
+    "radio": "التلاوات الإذاعية",
+    "hafalat": "محافل وتلاوات خارجية",
+    "video": "تلاوات مرئية",
+    "shubah": "مصحف شعبة",
+    "adhan": "أذان وإنشاد",
+    "gallery": "صور الشيخ",
+    "unsorted": "غير مصنّف",
+}
+
+# ترتيب الفحص مهم: الأخصّ أولًا حتى لا يبتلع «مصحف» قسم «شعبة»
+_SECTION_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("gallery", ("صور", "صوره", "صورة", "معرض")),
+    ("video", ("فيديو", "مرئي", "مرئيه", "visual")),
+    ("shubah", ("شعبة", "شعبه")),
+    ("adhan", ("اذان", "انشاد", "ابتهال", "تكبير", "صلاة على النبي")),
+    ("radio", ("اذاعي", "اذاعه", "استوديو", "راديو")),
+    ("hafalat", ("محفل", "محافل", "حفل", "حفلات", "خارجي", "خارجيه", "مسجد", "ليبي", "اقصى")),
+    ("murattal", ("مرتل", "مصحف")),
+)
+
+# ما يُزال من التسمية التوضيحية: روابط ومعرّفات وحسابات
+_URL_RE = re.compile(r"(https?://\S+|t\.me/\S+|www\.\S+)", re.IGNORECASE)
+_HANDLE_RE = re.compile(r"@[\w_]+")
+_HASHTAG_RE = re.compile(r"#([\w_\u0600-\u06FF]+)")
+_SEGMENT_SPLIT = re.compile(r"[|\n•·]+")
+# عبارات دعائية متكررة في التسميات؛ لا تُحذف إن كان المقطع يذكر سورة
+_BOILERPLATE_RE = re.compile(
+    r"(تابعون|اشترك|قناتنا|جميع الحقوق|حقوق محفوظة|للتواصل|للإعلانات|"
+    r"subscribe|follow\s*us|telegram|تليجرام|تيليجرام|بوت)",
+    re.IGNORECASE,
+)
+# تسميات لا تحمل عنوانًا: اسم البوت المصدر أو اسم الشيخ وحده
+_EMPTY_TITLES = {
+    "al_minshawi_bot",
+    "alminshawibot",
+    "minshawi",
+    "المنشاوي",
+    "الشيخ المنشاوي",
+    "الشيخ محمد صديق المنشاوي",
+    "محمد صديق المنشاوي",
+}
+
+MAX_TITLE = 120
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_AYAH_RANGE_RE = re.compile(r"(\d{1,3})\s*(?:-|–|—|ـ|إلى|الى)\s*(\d{1,3})")
+_SURAH_NAME_TO_NUMBER: dict[str, int] = {}
+for _surah in SURAHS:
+    _SURAH_NAME_TO_NUMBER[_surah.name] = _surah.number
+    _SURAH_NAME_TO_NUMBER.setdefault(_surah.name.lstrip("ال"), _surah.number)
+
+
+def _normalise(text: str) -> str:
+    """توحيد الحروف للمطابقة فقط، لا للعرض."""
+    out = text.translate(_ARABIC_DIGITS)
+    for src, dst in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")):
+        out = out.replace(src, dst)
+    return out
+
+
+def _keep_segment(segment: str) -> bool:
+    if not segment:
+        return False
+    if "سورة" in segment or "سوره" in segment:
+        return True
+    return _BOILERPLATE_RE.search(segment) is None
+
+
+def _tidy(text: str) -> str:
+    text = _URL_RE.sub(" ", text)
+    text = _HANDLE_RE.sub(" ", text)
+    segments = [s.strip(" -—–·\t") for s in _SEGMENT_SPLIT.split(text)]
+    kept = [s for s in segments if _keep_segment(s)]
+    out = " — ".join(kept).strip(" -—–·")
+    out = re.sub(r"\s+", " ", out)
+    return out[:MAX_TITLE].strip()
+
+
+def clean_title(
+    raw: str | None,
+    *,
+    file_name: str | None = None,
+    index: int | None = None,
+) -> str:
+    """عنوان من التسمية، ثم من اسم الملف، ثم من الشيخ ورقم التسجيل.
+
+    لا نضيف مكانًا ولا تاريخًا ولا رواية: ما لا يقوله النص لا نكتبه.
+    """
+    for candidate in (raw, _strip_extension(file_name)):
+        title = _tidy(candidate or "")
+        if title and title.strip().lower() not in _EMPTY_TITLES:
+            return title
+    if index is not None:
+        return f"تلاوة {RECITER_TITLE} ({index})"
+    return f"تلاوة {RECITER_TITLE}"
+
+
+def _strip_extension(file_name: str | None) -> str | None:
+    if not file_name:
+        return None
+    name = file_name.replace("\\", "/").split("/")[-1]
+    if "." in name:
+        name = name.rsplit(".", 1)[0]
+    return name.replace("_", " ")
+
+
+def parse_surah_and_ayah(text: str) -> tuple[int | None, int | None, int | None]:
+    """رقم السورة ونطاق الآيات من نص التسمية، أو None عند الغياب."""
+    normalised = _normalise(text)
+    surah = None
+    # الاسم الأطول أولًا حتى لا يسبق «الحج» «الحجر»
+    for name in sorted(_SURAH_NAME_TO_NUMBER, key=len, reverse=True):
+        if _normalise(name) and _normalise(name) in normalised:
+            surah = _SURAH_NAME_TO_NUMBER[name]
+            break
+    ayah_from = ayah_to = None
+    match = _AYAH_RANGE_RE.search(normalised)
+    if match:
+        ayah_from, ayah_to = int(match.group(1)), int(match.group(2))
+        if ayah_from > ayah_to:
+            ayah_from, ayah_to = ayah_to, ayah_from
+    return surah, ayah_from, ayah_to
+
+
+def infer_section(text: str, default: str = "unsorted") -> str:
+    """قسم المصدر من الهاشتاقات والنص، وإلا القسم الافتراضي للمالك."""
+    normalised = _normalise(text)
+    for section, keywords in _SECTION_KEYWORDS:
+        if any(_normalise(word) in normalised for word in keywords):
+            return section
+    return default if default in SECTIONS else "unsorted"
+
+
+def parse_caption(
+    raw: str | None,
+    *,
+    file_name: str | None = None,
+    index: int | None = None,
+    default_section: str = "unsorted",
+) -> dict:
+    """عنوان محفوظ + ما نستخرجه من التسمية دون إعادة صياغة."""
+    text = (raw or "").strip()
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    title = clean_title(first_line or text, file_name=file_name, index=index)
+    hashtags = _HASHTAG_RE.findall(text)
+    surah, ayah_from, ayah_to = parse_surah_and_ayah(f"{first_line}\n{title}")
+    return {
+        "title": title,
+        "hashtags": hashtags,
+        "surah_number": surah,
+        "ayah_from": ayah_from,
+        "ayah_to": ayah_to,
+        "section": infer_section(" ".join(hashtags) + " " + text, default_section),
+    }
+
+
+async def get_default_section(session: AsyncSession) -> str:
+    setting = await session.get(AppSetting, DEFAULT_SECTION_KEY)
+    if setting is None:
+        return "unsorted"
+    value = setting.value or {}
+    section = value.get("section") if isinstance(value, dict) else None
+    return section if section in SECTIONS else "unsorted"
+
+
+async def set_default_section(session: AsyncSession, section: str) -> None:
+    setting = await session.get(AppSetting, DEFAULT_SECTION_KEY)
+    if setting is None:
+        session.add(AppSetting(key=DEFAULT_SECTION_KEY, value={"section": section}))
+    else:
+        setting.value = {"section": section}
+    await session.flush()
+
+
+async def count_recordings(session: AsyncSession) -> int:
+    return (await session.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+
+
+async def list_recordings(session: AsyncSession, offset: int, limit: int) -> list[MahfilRecording]:
+    """مرتبة بالسورة ثم الآية ثم وقت الاستيراد: ما لا سورة له يبقى في الآخر."""
+    rows = await session.execute(
+        select(MahfilRecording)
+        .order_by(
+            MahfilRecording.surah_number.is_(None),
+            MahfilRecording.surah_number,
+            MahfilRecording.ayah_from.is_(None),
+            MahfilRecording.ayah_from,
+            MahfilRecording.imported_at,
+            MahfilRecording.id,
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+    return list(rows.scalars().all())
+
+
+async def get_recording(session: AsyncSession, recording_id: int) -> MahfilRecording | None:
+    return await session.get(MahfilRecording, int(recording_id))
+
+
+async def import_recording(
+    session: AsyncSession,
+    *,
+    file_id: str,
+    file_unique_id: str,
+    title: str,
+    media_kind: str,
+    section: str = "unsorted",
+    surah_number: int | None = None,
+    ayah_from: int | None = None,
+    ayah_to: int | None = None,
+    hashtags: list[str] | None = None,
+    duration: int | None = None,
+    file_size: int | None = None,
+) -> str:
+    """يضيف تسجيلًا أو يحدّثه؛ يرجع added أو known أو restored."""
+    row = (
+        await session.execute(
+            select(MahfilRecording).where(MahfilRecording.file_unique_id == file_unique_id)
+        )
+    ).scalar_one_or_none()
+    tags = " ".join(hashtags or [])
+    if row is None:
+        session.add(
+            MahfilRecording(
+                file_unique_id=file_unique_id,
+                file_id=file_id,
+                title=title,
+                media_kind=media_kind,
+                section=section,
+                surah_number=surah_number,
+                ayah_from=ayah_from,
+                ayah_to=ayah_to,
+                hashtags=tags,
+                duration=duration,
+                file_size=file_size,
+            )
+        )
+        await session.flush()
+        return "added"
+    # نفس الملف مرة أخرى: نحدّث المرجع ونرفع علامة الحاجة لإعادة التوجيه
+    restored = row.needs_reimport or not row.file_id
+    row.file_id = file_id
+    row.needs_reimport = False
+    if duration is not None:
+        row.duration = duration
+    if file_size is not None:
+        row.file_size = file_size
+    if tags:
+        row.hashtags = tags
+    if row.section == "unsorted" and section != "unsorted":
+        row.section = section
+    await session.flush()
+    return "restored" if restored else "known"
+
+
+async def mark_needs_reimport(session: AsyncSession, row: MahfilRecording) -> None:
+    """تيليجرام رفض المعرّف: ننساه ونطلب إعادة توجيه بدل إظهار خطأ."""
+    row.file_id = ""
+    row.needs_reimport = True
+    await session.flush()
+
+
+async def clear_recordings(session: AsyncSession) -> int:
+    total = await count_recordings(session)
+    await session.execute(delete(MahfilRecording))
+    await session.flush()
+    return total
+
+
+# ---------------------------------------------------------------------------
+# النسخة الدائمة: ملف بذرة في المستودع + تصدير للمالك
+#
+# تحذير: معرّفات file_id صالحة لهذا البوت وتوكنه فقط. لو أُلغي التوكن أو
+# أُنشئ بوت جديد، تصبح كل المراجع في ملف البذرة غير صالحة، ولا بد من إعادة
+# بناء الملف بتوجيه التسجيلات من جديد ثم تصديرها بـ /mahfil_export.
+# ---------------------------------------------------------------------------
+
+SEED_PATH = Path(__file__).resolve().parent.parent / "content" / "mahafil_seed.json"
+
+
+def seed_payload(rows: list[MahfilRecording]) -> dict:
+    """الشكل الذي يُصدَّر ويُحفظ كبذرة."""
+    return {
+        "version": 1,
+        "reciter": RECITER_TITLE,
+        "items": [
+            {
+                "file_id": row.file_id,
+                "file_unique_id": row.file_unique_id,
+                "title": row.title,
+                "media_kind": row.media_kind,
+                "section": row.section,
+                "surah_number": row.surah_number,
+                "ayah_from": row.ayah_from,
+                "ayah_to": row.ayah_to,
+                "hashtags": row.hashtags.split() if row.hashtags else [],
+                "duration": row.duration,
+                "file_size": row.file_size,
+            }
+            for row in rows
+        ],
+    }
+
+
+async def export_payload(session: AsyncSession) -> dict:
+    rows = list(
+        (await session.execute(select(MahfilRecording).order_by(MahfilRecording.id))).scalars().all()
+    )
+    return seed_payload(rows)
+
+
+def load_seed(path: Path | None = None) -> list[dict]:
+    """يقرأ ملف البذرة إن وُجد؛ أي خطأ يعني بذرة غير صالحة فلا نكسر التشغيل."""
+    target = path or SEED_PATH
+    if not target.exists():
+        return []
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = data.get("items") if isinstance(data, dict) else None
+    return items if isinstance(items, list) else []
+
+
+async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> dict:
+    """يدمج البذرة مع ما استُورد مباشرة: لا تكرار، والمعرّف الحيّ يبقى الأحدث."""
+    records = load_seed() if items is None else items
+    added = known = 0
+    for item in records:
+        unique = (item.get("file_unique_id") or "").strip()
+        if not unique:
+            continue
+        row = (
+            await session.execute(
+                select(MahfilRecording).where(MahfilRecording.file_unique_id == unique)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            session.add(
+                MahfilRecording(
+                    file_unique_id=unique,
+                    file_id=(item.get("file_id") or "").strip(),
+                    title=(item.get("title") or "").strip() or RECITER_TITLE,
+                    media_kind=(item.get("media_kind") or "audio"),
+                    section=(item.get("section") or "unsorted"),
+                    surah_number=item.get("surah_number"),
+                    ayah_from=item.get("ayah_from"),
+                    ayah_to=item.get("ayah_to"),
+                    hashtags=" ".join(item.get("hashtags") or []),
+                    duration=item.get("duration"),
+                    file_size=item.get("file_size"),
+                )
+            )
+            added += 1
+        else:
+            # صفّ حيّ موجود: لا نستبدل مرجعه بمرجع قديم من البذرة
+            if not row.file_id and item.get("file_id"):
+                row.file_id = item["file_id"]
+                row.needs_reimport = False
+            known += 1
+    await session.flush()
+    return {"added": added, "known": known}

@@ -58,6 +58,12 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     from bot.services import ads_service
 
     await ads_service.ensure_default(session)
+    # بذرة المحافل الملتزمة في المستودع: تُدمج مع ما استُورد مباشرة، بلا وحدة تخزين
+    from bot.services import mahafil_service
+
+    merged = await mahafil_service.merge_seed(session)
+    if merged["added"]:
+        logger.info("Mahafil seed merged: %s", merged)
     await session.commit()
     from bot.services import actions_service
 

@@ -509,3 +509,46 @@ class UserEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (Index("ix_events_event_created", "event", "created_at"),)
+
+
+class SurahAudioCache(Base):
+    """معرّف ملف تيليجرام لتلاوة أُرسلت سابقًا (حسب القارئ والسورة).
+
+    الضغط والرفع في كل طلب يستهلك دقائق وعشرات الميجابايت؛ تيليجرام يعيد
+    file_id بعد أول إرسال، وإعادة استخدامه ترسل الملف نفسه في لحظة.
+    """
+
+    __tablename__ = "surah_audio_cache"
+
+    reciter_slug: Mapped[str] = mapped_column(String(80), primary_key=True)
+    surah_number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    file_id: Mapped[str] = mapped_column(String(255))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MahfilRecording(Base):
+    """محفل مستورد: مرجع ملف في تيليجرام، لا صوت محفوظ عندنا.
+
+    المالك يوجّه التسجيل إلى البوت فيصل file_id صالح للبوت نفسه، ويعيد إرساله
+    بلا حدّ حجم ولا رفع. لا نحفظ بايتات، فلا نحتاج وحدة تخزين.
+    """
+
+    __tablename__ = "mahfil_recordings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    file_unique_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    file_id: Mapped[str] = mapped_column(String(255), default="")
+    title: Mapped[str] = mapped_column(String(200))
+    media_kind: Mapped[str] = mapped_column(String(16), default="audio")  # audio / voice / document / video
+    # قسم المصدر كما استُنتج من الهاشتاقات أو من القسم الافتراضي الذي يضبطه المالك
+    section: Mapped[str] = mapped_column(String(24), default="unsorted", index=True)
+    surah_number: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    ayah_from: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ayah_to: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hashtags: Mapped[str] = mapped_column(Text, default="")
+    duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # رفض تيليجرام المعرّف: نحتاج إعادة توجيه من المالك
+    needs_reimport: Mapped[bool] = mapped_column(Boolean, default=False)
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

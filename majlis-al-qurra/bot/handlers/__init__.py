@@ -13,6 +13,7 @@ from bot.handlers import (
     hadith,
     haram,
     library,
+    mahafil,
     mushaf,
     prayer,
     quran,
@@ -30,6 +31,7 @@ def build_root_router() -> Router:
     root.include_router(ads.router)
     root.include_router(account.router)
     root.include_router(quran.router)
+    root.include_router(mahafil.router)
     root.include_router(mushaf.router)
     root.include_router(radio.router)
     root.include_router(adhkar.router)

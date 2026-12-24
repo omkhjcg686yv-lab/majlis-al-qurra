@@ -1,0 +1,192 @@
+"""محافل المالك: تنظيف العنوان، الاستيراد بالمرجع، والتكرار."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from bot.content.seed_mahafil import (
+    MAHAFIL_IMPORT_HINT,
+    MAHAFIL_RIWAYA_NOTE,
+    mahafil_for,
+)
+from bot.services import mahafil_service
+
+
+def test_section_metadata_is_local_only():
+    section = mahafil_for("minshawi")
+    assert section is not None
+    assert "المنشاوي" in section["title"]
+    assert "items" not in section
+    assert mahafil_for("nobody") is None
+
+
+def test_module_holds_no_external_source():
+    """لا رابط صوتي خارجي في هذا القسم: المصدر الوحيد هو توجيه المالك."""
+    source = (Path(__file__).resolve().parents[1] / "bot/content/seed_mahafil.py").read_text(encoding="utf-8")
+    assert "http" not in source
+    assert "alminshawi" not in source.lower()
+    assert MAHAFIL_IMPORT_HINT
+    assert "القراءات العشر" in MAHAFIL_RIWAYA_NOTE
+
+
+def test_title_from_caption_is_cleaned():
+    title = mahafil_service.clean_title(
+        "سورة يوسف كاملة | تابعونا على القناة | https://t.me/example @someone"
+    )
+    assert "سورة يوسف" in title
+    assert "تابعونا" not in title
+    assert "t.me" not in title
+    assert "@" not in title
+
+
+def test_title_falls_back_to_file_name():
+    assert "يوسف" in mahafil_service.clean_title(None, file_name="سورة يوسف.mp3")
+    # التسمية اسم البوت وحده لا تصلح عنوانًا
+    assert "يوسف" in mahafil_service.clean_title(
+        "Al_Minshawi_bot", file_name="سورة يوسف.mp3"
+    )
+
+
+def test_title_falls_back_to_reciter_and_index():
+    title = mahafil_service.clean_title(None, file_name=None, index=7)
+    assert "المنشاوي" in title
+    assert "7" in title
+
+
+def test_title_is_trimmed_and_bounded():
+    title = mahafil_service.clean_title("سورة " + "ا" * 400)
+    assert len(title) <= mahafil_service.MAX_TITLE
+
+
+async def test_import_adds_then_dedupes(session):
+    first = await mahafil_service.import_recording(
+        session,
+        file_id="F1",
+        file_unique_id="U1",
+        title="سورة يوسف",
+        media_kind="audio",
+        duration=120,
+        file_size=1024,
+    )
+    assert first == "added"
+    again = await mahafil_service.import_recording(
+        session,
+        file_id="F2",
+        file_unique_id="U1",
+        title="سورة يوسف",
+        media_kind="audio",
+    )
+    assert again == "known"
+    assert await mahafil_service.count_recordings(session) == 1
+    row = (await mahafil_service.list_recordings(session, 0, 10))[0]
+    assert row.file_id == "F2"  # المرجع يُحدَّث لأحدث إرسال
+
+
+async def test_reimport_restores_a_broken_reference(session):
+    await mahafil_service.import_recording(
+        session,
+        file_id="F1",
+        file_unique_id="U1",
+        title="سورة يوسف",
+        media_kind="audio",
+    )
+    row = (await mahafil_service.list_recordings(session, 0, 10))[0]
+    await mahafil_service.mark_needs_reimport(session, row)
+    assert row.file_id == "" and row.needs_reimport is True
+    outcome = await mahafil_service.import_recording(
+        session,
+        file_id="F9",
+        file_unique_id="U1",
+        title="سورة يوسف",
+        media_kind="audio",
+    )
+    assert outcome == "restored"
+    assert row.file_id == "F9" and row.needs_reimport is False
+
+
+async def test_clear_removes_everything(session):
+    for i in range(3):
+        await mahafil_service.import_recording(
+            session,
+            file_id=f"F{i}",
+            file_unique_id=f"U{i}",
+            title=f"تلاوة {i}",
+            media_kind="audio",
+        )
+    assert await mahafil_service.clear_recordings(session) == 3
+    assert await mahafil_service.count_recordings(session) == 0
+
+
+async def test_export_payload_carries_every_field(session):
+    await mahafil_service.import_recording(
+        session,
+        file_id="F1",
+        file_unique_id="U1",
+        title="سورة البقرة ١٨٣–١٨٩",
+        media_kind="audio",
+        section="hafalat",
+        surah_number=2,
+        ayah_from=183,
+        ayah_to=189,
+        hashtags=["محافل", "الأقصى"],
+        duration=1534,
+        file_size=6355036,
+    )
+    payload = await mahafil_service.export_payload(session)
+    assert payload["version"] == 1
+    item = payload["items"][0]
+    for field in (
+        "file_id",
+        "file_unique_id",
+        "title",
+        "media_kind",
+        "section",
+        "surah_number",
+        "ayah_from",
+        "ayah_to",
+        "hashtags",
+        "duration",
+        "file_size",
+    ):
+        assert field in item, field
+    assert item["hashtags"] == ["محافل", "الأقصى"]
+
+
+async def test_merge_seed_adds_new_and_keeps_the_live_reference(session):
+    await mahafil_service.import_recording(
+        session,
+        file_id="LIVE-ID",
+        file_unique_id="U1",
+        title="حيّ",
+        media_kind="audio",
+    )
+    merged = await mahafil_service.merge_seed(
+        session,
+        [
+            {"file_unique_id": "U1", "file_id": "SEED-OLD", "title": "قديم"},
+            {
+                "file_unique_id": "U2",
+                "file_id": "SEED-NEW",
+                "title": "سورة يوسف",
+                "section": "hafalat",
+                "surah_number": 12,
+            },
+        ],
+    )
+    assert merged == {"added": 1, "known": 1}
+    rows = {r.file_unique_id: r for r in await mahafil_service.list_recordings(session, 0, 10)}
+    assert rows["U1"].file_id == "LIVE-ID"  # البذرة لا تُطمس المرجع الأحدث
+    assert rows["U2"].section == "hafalat" and rows["U2"].surah_number == 12
+
+
+def test_load_seed_survives_a_bad_file(tmp_path):
+    import json
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{ليس JSON", encoding="utf-8")
+    assert mahafil_service.load_seed(bad) == []
+
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"items": [{"file_unique_id": "A"}]}), encoding="utf-8")
+    assert mahafil_service.load_seed(good)[0]["file_unique_id"] == "A"
+
+    assert mahafil_service.load_seed(tmp_path / "missing.json") == []

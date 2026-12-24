@@ -24,11 +24,19 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.content.reciter_availability import available_surahs, is_surah_available, surah_count
+from bot.content.seed_mahafil import MAHAFIL_IMPORT_HINT, MAHAFIL_RIWAYA_NOTE, mahafil_for
 from bot.content.seed_utmani import UTMANI_VIDEOS
 from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
 from bot.database.models import Favorite, Reciter
 from bot.keyboards.common import back_home, main_menu, nav_kb, paginate_kb
-from bot.services import actions_service, haram_thumb_service, quran_service
+from bot.security.permissions import is_owner
+from bot.services import (
+    actions_service,
+    audio_cache,
+    haram_thumb_service,
+    mahafil_service,
+    quran_service,
+)
 from bot.services.http import HttpError
 from bot.services.stats_service import record_event
 
@@ -38,6 +46,7 @@ router = Router(name="quran")
 PAGE_SIZE = 8
 SURAH_PAGE_SIZE = 12
 UTMANI_PAGE_SIZE = 6
+MAHAFIL_PAGE_SIZE = 6
 
 
 async def _safe_edit_text(message: Message, text: str, reply_markup=None) -> None:
@@ -132,6 +141,7 @@ async def quran_home(callback: CallbackQuery, session: AsyncSession, db_user) ->
     kb.button(text="🎙️ مصطفى إسماعيل", callback_data="q:ismail")
     kb.button(text="🎙️ أحمد نعينع", callback_data="q:naina")
     kb.button(text="🎙️ محمد أبو السعود العتموني", callback_data="q:utmani:0")
+    kb.button(text="🕌 محافل المنشاوي", callback_data="q:mahafil:minshawi:0")
     kb.button(text="🎙️ قائمة القراء", callback_data="q:reciters:0")
     kb.button(text="🔎 البحث عن قارئ", callback_data="q:search_reciter")
     kb.button(text="🔎 البحث عن سورة", callback_data="q:search_surah")
@@ -154,13 +164,93 @@ async def quran_home(callback: CallbackQuery, session: AsyncSession, db_user) ->
 @router.callback_query(F.data == "q:minshawi")
 async def quran_minshawi(callback: CallbackQuery, session: AsyncSession) -> None:
     await callback.answer()
+    section = mahafil_for("minshawi")
+    extra = []
+    note = None
+    if section is not None:
+        total = await mahafil_service.count_recordings(session)
+        label = f"🕌 محافل الشيخ ({total} تسجيلًا)" if total else "🕌 محافل الشيخ"
+        extra = [(label, "q:mahafil:minshawi:0")]
+        note = "🕌 وللشيخ محافل مسجّلة من المساجد والمناسبات، منفصلة عن نسخ المصحف الكاملة."
     await _reciter_family(
         callback,
         session,
         "minshawi%",
         "تلاوات الشيخ محمد صديق المنشاوي",
         "تلاوات الشيخ محمد صديق المنشاوي غير متاحة حاليًا.",
+        extra_buttons=extra,
+        note=note,
     )
+
+
+@router.callback_query(F.data.startswith("q:mahafil:"))
+async def quran_mahafil(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    """محافل الشيخ كما استوردها المالك: قائمة مرقّمة، والإرسال بالمرجع."""
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer()
+        return
+    _, _, slug, page_s = parts
+    section = mahafil_for(slug)
+    if section is None:
+        await callback.answer("لا يوجد قسم محافل لهذا القارئ.", show_alert=True)
+        return
+    try:
+        page = int(page_s)
+    except ValueError:
+        page = 0
+    total = await mahafil_service.count_recordings(session)
+    pages = max(1, math.ceil(total / MAHAFIL_PAGE_SIZE)) if total else 1
+    page = max(0, min(page, pages - 1))
+    rows = (
+        await mahafil_service.list_recordings(
+            session, page * MAHAFIL_PAGE_SIZE, MAHAFIL_PAGE_SIZE
+        )
+        if total
+        else []
+    )
+    await callback.answer()
+    await record_event(session, db_user.id, "section_open", f"mahafil:{slug}")
+
+    owner = is_owner(db_user.id)
+    kb = InlineKeyboardBuilder()
+    for row in rows:
+        label = row.title if len(row.title) <= 48 else row.title[:47] + "…"
+        prefix = "▶️" if row.file_id else "⏳"
+        kb.button(text=f"{prefix} {label}", callback_data=f"q:mahfil:play:{row.id}")
+    kb.adjust(1)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"q:mahafil:{slug}:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"q:mahafil:{slug}:{page + 1}"))
+    kb.row(*nav)
+    if owner:
+        kb.row(InlineKeyboardButton(text="🗑 مسح كل المحافل", callback_data="q:mahfil:clear"))
+    kb.row(
+        InlineKeyboardButton(text="🔙 رجوع", callback_data=f"q:{slug}"),
+        InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"),
+    )
+
+    head = f"🕌 <b>{html.escape(section['title'])}</b>"
+    if not total:
+        body = "لا توجد محافل بعد."
+        if owner:
+            body += f"\n\n{MAHAFIL_IMPORT_HINT}"
+        text = f"{head}\n{body}"
+    else:
+        lines = [
+            head,
+            f"الصفحة {page + 1}/{pages} — عدد المحافل: <b>{total}</b>",
+            "",
+            f"• {MAHAFIL_RIWAYA_NOTE}",
+            f"• {section['note']}",
+        ]
+        if owner:
+            lines += ["", f"➕ {MAHAFIL_IMPORT_HINT}"]
+        text = "\n".join(lines)
+    await _safe_edit_text(callback.message, text, kb.as_markup())
 
 
 async def _reciter_family(
@@ -169,6 +259,8 @@ async def _reciter_family(
     slug_prefix: str,
     title: str,
     empty_text: str,
+    extra_buttons: list[tuple[str, str]] | None = None,
+    note: str | None = None,
 ) -> None:
     rows = (
         await session.execute(
@@ -181,16 +273,19 @@ async def _reciter_family(
         await _safe_edit_text(callback.message, empty_text, back_home("m:quran"))
         return
     kb = InlineKeyboardBuilder()
+    for label, data in extra_buttons or []:
+        kb.button(text=label, callback_data=data)
     for r in rows:
         kb.button(text=f"🎙️ {r.name_ar}", callback_data=f"q:reciter:{r.id}:0")
     kb.adjust(1)
     kb.row(*nav_kb("m:quran"))
-    await _safe_edit_text(
-        callback.message,
+    text = (
         f"🎙️ <b>{title}</b>\n\n"
-        "اختر النسخة التي تريد الاستماع إليها — كل نسخة تضم 114 سورة كاملة:",
-        kb.as_markup(),
+        "اختر النسخة التي تريد الاستماع إليها — كل نسخة تضم 114 سورة كاملة:"
     )
+    if note:
+        text += f"\n\n{note}"
+    await _safe_edit_text(callback.message, text, kb.as_markup())
 
 
 @router.callback_query(F.data == "q:husary")
@@ -461,6 +556,14 @@ async def quran_surahs(callback: CallbackQuery, session: AsyncSession) -> None:
     )
 
 
+async def _notify_audio_failure(callback: CallbackQuery, text: str) -> None:
+    """الـ callback أُجيب قبل التجهيز، فالتنبيه لن يظهر؛ نرسل رسالة في المحادثة."""
+    try:
+        await callback.message.answer(f"⚠️ {text}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_user, rid: int, surah_number: int) -> None:
     reciter = await session.get(Reciter, rid)
     info = SURAH_BY_NUMBER.get(surah_number)
@@ -496,6 +599,31 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
            InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
     status_msg = None
     local_path: Path | None = None
+
+    # نغلق مؤشر الانتظار قبل تجهيز الصوت: ضغط تلاوة طويلة قد يستغرق دقائق،
+    # وردّ الـ callback بعدها يصبح قديمًا فيرفضه تيليجرام، فيظهر تنبيه خطأ
+    # كاذب رغم أن التلاوة وصلت فعلًا.
+    await callback.answer()
+
+    # معرّف ملف من إرسال سابق: الطلب الثاني فوري بلا ffmpeg ولا رفع.
+    cached_file_id = await audio_cache.get_file_id(session, reciter.slug, surah_number)
+    if cached_file_id:
+        try:
+            await callback.message.answer_audio(
+                audio=cached_file_id,
+                title=f"سورة {info.name}",
+                performer=reciter.name_ar,
+                caption=caption,
+                reply_markup=kb.as_markup(),
+            )
+            return
+        except TelegramBadRequest as exc:
+            # معرّف لم يعد صالحًا (حُذف الملف من خوادم تيليجرام): ننساه ونعيد التجهيز.
+            logger.warning(
+                "cached file_id rejected reciter=%s surah=%s: %s", reciter.slug, surah_number, exc
+            )
+            await audio_cache.forget_file_id(session, reciter.slug, surah_number)
+
     try:
         size = await actions_service._head_size(url)
         if size is not None and size > actions_service.SAFE_AUDIO_BYTES:
@@ -511,18 +639,20 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
             if isinstance(source, Path)
             else source
         )
-        await callback.message.answer_audio(
+        sent = await callback.message.answer_audio(
             audio=audio_input,
             title=f"سورة {info.name}",
             performer=reciter.name_ar,
             caption=caption,
             reply_markup=kb.as_markup(),
         )
-        await callback.answer()
+        file_id = getattr(getattr(sent, "audio", None), "file_id", None)
+        if file_id:
+            await audio_cache.save_file_id(session, reciter.slug, surah_number, file_id, size)
     except actions_service.AudioPrepError as exc:
         # سبب مفهوم للمستخدم بدل الخطأ العام (مثلًا أداة ضغط غير متوفرة)
         logger.warning("audio prep failed reciter=%s surah=%s: %s", reciter.slug, surah_number, exc)
-        await callback.answer(f"{exc}", show_alert=True)
+        await _notify_audio_failure(callback, f"{exc}")
     except TelegramBadRequest as exc:
         logger.warning("telegram rejected audio reciter=%s surah=%s: %s", reciter.slug, surah_number, exc)
         detail = str(exc).lower()
@@ -533,12 +663,10 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
             )
         else:
             text = "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل."
-        await callback.answer(text, show_alert=True)
+        await _notify_audio_failure(callback, text)
     except Exception:  # noqa: BLE001
         logger.exception("Failed to send surah audio reciter=%s surah=%s", reciter.slug, surah_number)
-        await callback.answer(
-            "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل.", show_alert=True
-        )
+        await _notify_audio_failure(callback, "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل.")
     finally:
         actions_service._cleanup_local(local_path)
         if status_msg is not None:
