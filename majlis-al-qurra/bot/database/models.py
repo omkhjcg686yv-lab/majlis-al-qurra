@@ -552,3 +552,16 @@ class MahfilRecording(Base):
     # رفض تيليجرام المعرّف: نحتاج إعادة توجيه من المالك
     needs_reimport: Mapped[bool] = mapped_column(Boolean, default=False)
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MahfilRecordingSurah(Base):
+    """فهرس السور التي يذكرها عنوان التسجيل، لا السورة الأساسية فقط.
+
+    التسجيل الواحد يمرّ من سورة إلى أخرى، والبحث يجب أن يجده بأي منهما،
+    بينما يبقى موضعه في التصفح على السورة الأساسية في mahfil_recordings.
+    """
+
+    __tablename__ = "mahfil_recording_surahs"
+
+    recording_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    surah_number: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)

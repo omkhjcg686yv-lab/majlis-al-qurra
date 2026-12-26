@@ -67,6 +67,10 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     rederived = await mahafil_service.rederive_sections(session)
     if rederived:
         logger.info("Mahafil sections re-derived from tags: %s", rederived)
+    # فهرس كل سورة يذكرها العنوان، لا السورة الأساسية فقط
+    index_stats = await mahafil_service.reindex_surahs(session)
+    if index_stats["indexed"]:
+        logger.info("Mahafil surah index built: %s", index_stats)
     await session.commit()
     from bot.services import actions_service
 

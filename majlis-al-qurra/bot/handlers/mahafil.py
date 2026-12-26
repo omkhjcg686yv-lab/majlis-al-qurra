@@ -560,7 +560,7 @@ async def do_search(message: Message, session: AsyncSession, state: FSMContext) 
             "لم أتعرّف على اسم سورة في هذا النص. جرّب اسمًا مثل «يوسف» أو «البقرة»."
         )
         return
-    total = await mahafil_service.count_in(session, surah=number)
+    total = await mahafil_service.count_for_surah(session, number)
     if not total:
         await message.answer(f"لا توجد تسجيلات لـ{mahafil_service.surah_label(number)} بعد.")
         return
@@ -570,11 +570,11 @@ async def do_search(message: Message, session: AsyncSession, state: FSMContext) 
 async def _show_surah_results(
     target, session: AsyncSession, surah: int, page: int, *, from_callback: bool
 ) -> None:
-    total = await mahafil_service.count_in(session, surah=surah)
+    total = await mahafil_service.count_for_surah(session, surah)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(0, min(page, pages - 1))
-    rows = await mahafil_service.list_in(
-        session, surah=surah, offset=page * PAGE_SIZE, limit=PAGE_SIZE
+    rows = await mahafil_service.recordings_for_surah(
+        session, surah, page * PAGE_SIZE, PAGE_SIZE
     )
     kb = InlineKeyboardBuilder()
     for row in rows:
@@ -710,5 +710,8 @@ async def rederive(callback: CallbackQuery, session: AsyncSession, db_user) -> N
         await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
         return
     fixed = await mahafil_service.rederive_sections(session)
-    await callback.answer(f"أُعيد تصنيف {fixed} تسجيلًا.")
+    stats = await mahafil_service.reindex_surahs(session)
+    await callback.answer(
+        f"أُعيد تصنيف {fixed} تسجيلًا، وفُهرس {stats['indexed']} ذكرًا لسورة."
+    )
     await browse_sections(_with_data(callback, "q:mahafil:minshawi:0"), session, db_user)

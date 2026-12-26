@@ -903,6 +903,10 @@ async def _add_grouped(session_factory):
                 ayah_from=ayah,
             ))
         await s.commit()
+        # فهرس السور يُبنى عند التشغيل، وهنا نبنيه صراحةً كما يفعل التشغيل
+        from bot.services import mahafil_service as _svc
+        await _svc.reindex_surahs(s)
+        await s.commit()
 
 
 async def test_mahafil_sections_list_shows_counts(dp, bot, session_factory):
@@ -1424,3 +1428,36 @@ async def test_empty_mahafil_section_explains_itself(dp, bot, session_factory):
     assert edits and "لا توجد محافل بعد" in edits[-1].text
     callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
     assert "q:mathil:clear" not in callbacks and "q:mahfil:clear" not in callbacks
+
+
+async def test_search_finds_a_recording_by_its_second_surah(dp, bot, session_factory):
+    """تسجيل يبدأ بالفاتحة ويمرّ بالبقرة: يُوجد بالبحث بكليهما."""
+    from bot.database.models import MahfilRecording
+    from bot.services import mahafil_service as svc
+
+    await _seed(session_factory)
+    async with session_factory() as s:
+        s.add(MahfilRecording(
+            file_unique_id="M1",
+            file_id="MF-1",
+            title="01-الفاتحة البقرة من 1 الى 29 الاذاعة المصرية 5-11-1955م",
+            media_kind="audio",
+            section="radio",
+            surah_number=1,
+            ayah_from=5,
+            ayah_to=11,
+        ))
+        await s.commit()
+    async with session_factory() as s:
+        await svc.reindex_surahs(s)
+        await s.commit()
+
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:find", update_id=420))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "البقرة", update_id=421))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends, "لم تُعرض نتائج البحث"
+    assert "البقرة" in (sends[-1].text or "")
+    play = [b for row in sends[-1].reply_markup.inline_keyboard for b in row
+            if (b.callback_data or "").startswith("q:mahfil:play:")]
+    assert len(play) == 1

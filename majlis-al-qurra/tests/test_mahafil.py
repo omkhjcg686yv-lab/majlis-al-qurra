@@ -241,3 +241,45 @@ async def test_section_counts_follow_the_source_order(session):
     assert counts["radio"] == 2 and counts["video"] == 1 and counts["unsorted"] == 1
     ordered = [key for key, _ in await mahafil_service.section_counts(session)]
     assert ordered.index("radio") < ordered.index("video") < ordered.index("unsorted")
+
+
+def test_primary_surah_comes_from_the_leading_number():
+    svc = mahafil_service
+    assert svc.primary_surah("01-الفاتحة البقرة من 1 الى 29 الاذاعة المصرية 5-11-1955م") == 1
+    assert svc.primary_surah("12-يوسف 1-20") == 12
+    assert svc.primary_surah("تلاوة من سورة الكهف") == 18
+
+
+def test_every_named_surah_is_found_in_order():
+    svc = mahafil_service
+    assert svc.surahs_in_title("01-الفاتحة البقرة من 1 الى 29") == [1, 2]
+    assert svc.surahs_in_title("44-الدخان 17-59 الجاثية 1-9 مصر") == [44, 45]
+    assert svc.surahs_in_title("حجة الوداع") == []
+
+
+def test_dates_are_not_ayah_ranges():
+    svc = mahafil_service
+    assert svc.ayah_range_for("01-الفاتحة البقرة 5-11-1955م", 1) == (None, None)
+    assert svc.ayah_range_for("02-البقرة 183-189 الأقصى 1964", 2) == (183, 189)
+    assert svc.ayah_range_for("01-الفاتحة 5-11", 1) == (None, None)
+
+
+async def test_reindex_indexes_second_surah_and_fixes_ranges(session):
+    svc = mahafil_service
+    await svc.import_recording(
+        session,
+        file_id="F1",
+        file_unique_id="U1",
+        title="01-الفاتحة البقرة 5-11-1955م",
+        media_kind="audio",
+        section="radio",
+        surah_number=1,
+        ayah_from=5,
+        ayah_to=11,
+    )
+    await svc.reindex_surahs(session)
+    row = (await svc.list_recordings(session, 0, 10))[0]
+    assert row.surah_number == 1  # الأساسية تحكم موضع التصفح
+    assert (row.ayah_from, row.ayah_to) == (None, None)  # التاريخ لم يبق نطاقًا
+    assert await svc.count_for_surah(session, 1) == 1
+    assert await svc.count_for_surah(session, 2) == 1  # البقرة مذكورة فتُوجد بالبحث

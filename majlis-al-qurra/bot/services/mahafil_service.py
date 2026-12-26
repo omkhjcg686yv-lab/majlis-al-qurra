@@ -16,7 +16,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
-from bot.database.models import AppSetting, MahfilRecording
+from bot.database.models import AppSetting, MahfilRecording, MahfilRecordingSurah
 
 RECITER_TITLE = "الشيخ محمد صديق المنشاوي"
 DEFAULT_SECTION_KEY = "mahafil_default_section"
@@ -68,7 +68,6 @@ _EMPTY_TITLES = {
 
 MAX_TITLE = 120
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
-_AYAH_RANGE_RE = re.compile(r"(\d{1,3})\s*(?:-|–|—|ـ|إلى|الى)\s*(\d{1,3})")
 _SURAH_NAME_TO_NUMBER: dict[str, int] = {}
 for _surah in SURAHS:
     _SURAH_NAME_TO_NUMBER[_surah.name] = _surah.number
@@ -129,24 +128,6 @@ def _strip_extension(file_name: str | None) -> str | None:
     return name.replace("_", " ")
 
 
-def parse_surah_and_ayah(text: str) -> tuple[int | None, int | None, int | None]:
-    """رقم السورة ونطاق الآيات من نص التسمية، أو None عند الغياب."""
-    normalised = _normalise(text)
-    surah = None
-    # الاسم الأطول أولًا حتى لا يسبق «الحج» «الحجر»
-    for name in sorted(_SURAH_NAME_TO_NUMBER, key=len, reverse=True):
-        if _normalise(name) and _normalise(name) in normalised:
-            surah = _SURAH_NAME_TO_NUMBER[name]
-            break
-    ayah_from = ayah_to = None
-    match = _AYAH_RANGE_RE.search(normalised)
-    if match:
-        ayah_from, ayah_to = int(match.group(1)), int(match.group(2))
-        if ayah_from > ayah_to:
-            ayah_from, ayah_to = ayah_to, ayah_from
-    return surah, ayah_from, ayah_to
-
-
 def infer_section(text: str, default: str = "unsorted") -> str:
     """قسم المصدر من الهاشتاقات والنص، وإلا القسم الافتراضي للمالك."""
     normalised = _normalise(text)
@@ -168,7 +149,9 @@ def parse_caption(
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
     title = clean_title(first_line or text, file_name=file_name, index=index)
     hashtags = _HASHTAG_RE.findall(text)
-    surah, ayah_from, ayah_to = parse_surah_and_ayah(f"{first_line}\n{title}")
+    source_line = first_line or title
+    surah = primary_surah(source_line)
+    ayah_from, ayah_to = ayah_range_for(source_line, surah)
     return {
         "title": title,
         "hashtags": hashtags,
@@ -288,6 +271,7 @@ async def mark_needs_reimport(session: AsyncSession, row: MahfilRecording) -> No
 
 async def clear_recordings(session: AsyncSession) -> int:
     total = await count_recordings(session)
+    await session.execute(delete(MahfilRecordingSurah))
     await session.execute(delete(MahfilRecording))
     await session.flush()
     return total
@@ -541,3 +525,135 @@ async def rederive_sections(session: AsyncSession) -> int:
             fixed += 1
     await session.flush()
     return fixed
+
+
+# ---------------------------------------------------------------------------
+# قراءة العنوان: السورة الأساسية، كل السور المذكورة، ونطاق الآيات
+# ---------------------------------------------------------------------------
+
+# تاريخ يوم-شهر-سنة، وسنة هجرية أو ميلادية، وأرقام متصلة بأسماء الشهور
+_DATE_PATTERNS = (
+    re.compile(r"\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{2,4}"),
+    re.compile(r"\d{3,4}\s*(?:هـ|ه\b|م\b|ah|ad)", re.IGNORECASE),
+    re.compile(r"(?:رمضان|شعبان|رجب|محرم|صفر|ربيع|جمادى|شوال|ذو)\s*\d{1,2}"),
+    re.compile(r"\d{1,2}\s*(?:رمضان|شعبان|رجب|محرم|صفر|شوال)"),
+)
+_LEADING_INDEX_RE = re.compile(r"^\s*\d{1,3}\s*[-–.)]\s*")
+_AYAH_RANGE_RE = re.compile(r"(\d{1,3})\s*(?:-|–|—|ـ|إلى|الى)\s*(\d{1,3})")
+
+
+def _strip_dates(text: str) -> str:
+    out = text
+    for pattern in _DATE_PATTERNS:
+        out = pattern.sub(" ", out)
+    return out
+
+
+def _word_pattern(name: str) -> re.Pattern:
+    """اسم السورة ككلمة مستقلة، حتى لا تُطابق «الحج» داخل «الحجة»."""
+    return re.compile(rf"(?<![\u0621-\u064a]){re.escape(name)}(?![\u0621-\u064a])")
+
+
+_SURAH_WORD_PATTERNS: tuple[tuple[int, re.Pattern], ...] = tuple(
+    (number, _word_pattern(_normalise(strip_diacritics(name))))
+    for name, number in sorted(_SURAH_NAME_TO_NUMBER.items(), key=lambda kv: -len(kv[0]))
+)
+
+
+def surahs_in_title(title: str) -> list[int]:
+    """كل سور العنوان بترتيب ظهورها، بلا تكرار."""
+    cleaned = _normalise(strip_diacritics(_strip_dates(title or "")))
+    found: list[tuple[int, int]] = []
+    for number, pattern in _SURAH_WORD_PATTERNS:
+        match = pattern.search(cleaned)
+        if match:
+            found.append((match.start(), number))
+    found.sort()
+    ordered: list[int] = []
+    for _, number in found:
+        if number not in ordered:
+            ordered.append(number)
+    return ordered
+
+
+def primary_surah(title: str) -> int | None:
+    """السورة التي يبدأ بها التسجيل: ما بعد رقم الترقيم، ثم أول سورة مذكورة."""
+    body = _LEADING_INDEX_RE.sub("", title or "")
+    named = surahs_in_title(body)
+    return named[0] if named else None
+
+
+def ayah_range_for(title: str, surah_number: int | None) -> tuple[int | None, int | None]:
+    """نطاق الآيات بعد إسقاط التواريخ، وبلا نطاق مستحيل لعدد آيات السورة."""
+    if surah_number is None:
+        return None, None
+    surah = SURAH_BY_NUMBER.get(surah_number)
+    if surah is None:
+        return None, None
+    cleaned = _normalise(strip_diacritics(_strip_dates(_LEADING_INDEX_RE.sub("", title or ""))))
+    match = _AYAH_RANGE_RE.search(cleaned)
+    if not match:
+        return None, None
+    first, last = int(match.group(1)), int(match.group(2))
+    if first > last:
+        first, last = last, first
+    # نطاق لا يمكن أن يوجد في هذه السورة: نُسقطه بدل عرضه خطأ
+    if first < 1 or last > surah.ayahs:
+        return None, None
+    return first, last
+
+
+async def reindex_surahs(session: AsyncSession) -> dict:
+    """يعيد بناء فهرس السور ونطاقات الآيات من العناوين المحفوظة.
+
+    لا يمسّ ملف البذرة: القراءة من العناوين المخزّنة عند التشغيل أو بطلب المالك.
+    """
+    rows = list((await session.execute(select(MahfilRecording))).scalars().all())
+    await session.execute(delete(MahfilRecordingSurah))
+    indexed = ranges_dropped = primary_changed = 0
+    for row in rows:
+        named = surahs_in_title(row.title)
+        primary = named[0] if named else None
+        if primary != row.surah_number:
+            row.surah_number = primary
+            primary_changed += 1
+        first, last = ayah_range_for(row.title, primary)
+        if (first, last) != (row.ayah_from, row.ayah_to):
+            if first is None and (row.ayah_from or row.ayah_to):
+                ranges_dropped += 1
+            row.ayah_from, row.ayah_to = first, last
+        for number in named:
+            session.add(
+                MahfilRecordingSurah(recording_id=row.id, surah_number=number)
+            )
+            indexed += 1
+    await session.flush()
+    return {
+        "indexed": indexed,
+        "primary_changed": primary_changed,
+        "ranges_dropped": ranges_dropped,
+    }
+
+
+async def recordings_for_surah(
+    session: AsyncSession, surah: int, offset: int, limit: int
+) -> list[MahfilRecording]:
+    rows = await session.execute(
+        select(MahfilRecording)
+        .join(MahfilRecordingSurah, MahfilRecordingSurah.recording_id == MahfilRecording.id)
+        .where(MahfilRecordingSurah.surah_number == surah)
+        .order_by(MahfilRecording.surah_number, MahfilRecording.ayah_from, MahfilRecording.id)
+        .offset(offset)
+        .limit(limit)
+    )
+    return list(rows.scalars().all())
+
+
+async def count_for_surah(session: AsyncSession, surah: int) -> int:
+    return (
+        await session.execute(
+            select(func.count(MahfilRecordingSurah.recording_id)).where(
+                MahfilRecordingSurah.surah_number == surah
+            )
+        )
+    ).scalar_one()
