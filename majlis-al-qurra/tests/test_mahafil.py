@@ -28,6 +28,36 @@ def test_module_holds_no_external_source():
     assert "القراءات العشر" in MAHAFIL_RIWAYA_NOTE
 
 
+def test_short_mahafil_request_is_a_list_request():
+    from bot.handlers.mahafil import is_mahafil_list_request
+
+    for text in ["محافل", "محافل الشيخ", "اعرض محافل الشيخ", "المحافل", "وريني محافل"]:
+        assert is_mahafil_list_request(text), text
+
+
+def test_mahafil_question_goes_to_the_assistant():
+    from bot.handlers.mahafil import is_mahafil_list_request
+
+    for text in [
+        "كم محفلًا عند المنشاوي؟",
+        "ما معنى محافل؟",
+        "مين عنده محافل الشيخ",
+        "ايه أحسن محافل؟",
+        "محافل",
+    ]:
+        if text == "محافل":
+            continue
+        assert not is_mahafil_list_request(text), text
+
+
+def test_long_mahafil_message_is_not_a_list_request():
+    from bot.handlers.mahafil import is_mahafil_list_request
+
+    assert not is_mahafil_list_request("محافل الشيخ " + "كلام طويل " * 8)
+    assert not is_mahafil_list_request("")
+    assert not is_mahafil_list_request("عندك تلاوات؟")
+
+
 def test_title_from_caption_is_cleaned():
     title = mahafil_service.clean_title(
         "سورة يوسف كاملة | تابعونا على القناة | https://t.me/example @someone"

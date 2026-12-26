@@ -187,6 +187,62 @@ async def test_quran_minshawi_hub_lists_four_versions(dp, bot, session_factory):
     assert len(set(cbs)) == 4
 
 
+async def test_main_menu_has_a_mahafil_shortcut(dp, bot):
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=31))
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    pairs = [
+        (b.text, b.callback_data)
+        for row in sends[-1].reply_markup.inline_keyboard
+        for b in row
+    ]
+    mahafil = [data for text, data in pairs if "محافل" in text]
+    assert mahafil == ["q:mahafil:minshawi:0"]
+    # بقية الأقسام كما هي
+    assert any("القرآن الكريم" in text for text, _ in pairs)
+
+
+async def test_mahafil_shortcut_opens_the_section(dp, bot, session_factory):
+    await _seed(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:mahafil:minshawi:0", update_id=32))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "محافل" in edits[-1].text
+
+
+async def test_mahafil_text_opens_the_section_instead_of_the_assistant(
+    dp, bot, session_factory, monkeypatch
+):
+    await _seed(session_factory)
+    asked: list[str] = []
+
+    async def fake_ask(session, user_id, prompt, **kwargs):
+        asked.append(prompt)
+        return "رد المساعد", None
+
+    monkeypatch.setattr("bot.handlers.assistant.ask", fake_ask)
+    for index, text in enumerate(["محافل", "محافل الشيخ", "اعرض محافل الشيخ"], start=40):
+        bot.session.calls.clear()
+        asked.clear()
+        await dp.feed_update(bot, _message_update(8001, text, update_id=index))
+        sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+        assert sends, text
+        assert "محافل" in sends[-1].text
+        assert not asked, f"الرسالة «{text}» ذهبت إلى المساعد"
+
+
+async def test_mahafil_question_still_goes_to_the_assistant(dp, bot, monkeypatch):
+    asked: list[str] = []
+
+    async def fake_ask(session, user_id, prompt, **kwargs):
+        asked.append(prompt)
+        return "الصبر حبس النفس.", None
+
+    monkeypatch.setattr("bot.handlers.assistant.ask", fake_ask)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(8001, "كم محفلًا عند المنشاوي؟", update_id=50))
+    assert asked == ["كم محفلًا عند المنشاوي؟"]
+
+
 async def test_any_text_message_goes_to_ai(dp, bot, monkeypatch):
     async def fake_ask(session, user_id, prompt, **kwargs):
         assert prompt == "ما معنى الصبر؟"

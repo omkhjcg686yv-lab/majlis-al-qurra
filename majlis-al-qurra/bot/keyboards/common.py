@@ -26,12 +26,17 @@ SECTIONS: list[tuple[str, str, str]] = [
 
 SECTION_TITLES: dict[str, str] = {key: title for key, title, _ in SECTIONS}
 
+# وجهة اختصار المحافل: قائمة أقسام المنشاوي
+MAHAFIL_SHORTCUT = "q:mahafil:minshawi:0"
+
 
 def main_menu(user_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for _, title, data in SECTIONS:
         kb.button(text=title, callback_data=data)
     kb.adjust(2)
+    # اختصار المحافل: ضغطة واحدة بدل المرور بالقرآن الكريم
+    kb.row(InlineKeyboardButton(text="🕌 محافل القراء", callback_data=MAHAFIL_SHORTCUT))
     if is_owner(user_id):
         kb.row(InlineKeyboardButton(text="👑 لوحة المالك", callback_data="adm:home"))
     return kb.as_markup()

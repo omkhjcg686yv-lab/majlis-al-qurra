@@ -15,7 +15,7 @@ from collections import Counter
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message
@@ -406,20 +406,11 @@ def _with_data(callback: CallbackQuery, data: str):
     return callback.model_copy(update={"data": data})
 
 
-@router.callback_query(F.data.startswith("q:mahafil:"))
-async def browse_sections(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
-    """قائمة أقسام المصدر مع عدد كل قسم، ثم السور داخل القسم."""
-    parts = callback.data.split(":")
-    if len(parts) != 4:
-        await callback.answer()
-        return
-    _, _, slug, _page = parts
+async def _sections_view(session: AsyncSession, db_user, slug: str):
+    """(نص، لوحة) شاشة أقسام المصدر — يشترك فيها الزر والنص القصير."""
     section_meta = mahafil_for(slug)
     if section_meta is None:
-        await callback.answer("لا يوجد قسم محافل لهذا القارئ.", show_alert=True)
-        return
-    await callback.answer()
-    await record_event(session, db_user.id, "section_open", f"mahafil:{slug}")
+        return None
     owner = is_owner(db_user.id)
     total = await mahafil_service.count_recordings(session)
     counts = await mahafil_service.section_counts(session) if total else []
@@ -453,7 +444,62 @@ async def browse_sections(callback: CallbackQuery, session: AsyncSession, db_use
         if owner:
             lines += ["", f"➕ {MAHAFIL_IMPORT_HINT}"]
         text = "\n".join(lines)
-    await _safe_edit(callback, text, kb.as_markup())
+    return text, kb.as_markup()
+
+
+@router.callback_query(F.data.startswith("q:mahafil:"))
+async def browse_sections(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    """قائمة أقسام المصدر مع عدد كل قسم، ثم السور داخل القسم."""
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer()
+        return
+    _, _, slug, _page = parts
+    view = await _sections_view(session, db_user, slug)
+    if view is None:
+        await callback.answer("لا يوجد قسم محافل لهذا القارئ.", show_alert=True)
+        return
+    await callback.answer()
+    await record_event(session, db_user.id, "section_open", f"mahafil:{slug}")
+    text, markup = view
+    await _safe_edit(callback, text, markup)
+
+
+# ---------------------------------------------------------------------------
+# الدخول النصي: «محافل» و«محافل الشيخ» تفتح القسم بدل الذهاب إلى المساعد
+# ---------------------------------------------------------------------------
+
+MAHAFIL_LIST_WORDS = ("محافل", "محفل", "المحافل")
+# كلمات تدل على سؤال: مثل هذه الرسائل تبقى للمساعد الذكي
+MAHAFIL_QUESTION_WORDS = (
+    "؟", "?", "هل", "ايه", "إيه", "كام", "كم", "كيف", "ازاي", "إزاي",
+    "ليه", "لماذا", "متى", "امتى", "فين", "أين", "اين", "مين",
+    "يعنى", "يعني", "معنى", "معناها", "بتاع", "دى", "دي",
+)
+MAHAFIL_TEXT_MAX = 40
+
+
+def is_mahafil_list_request(text: str) -> bool:
+    """طلب قائمة قصير لا سؤال: «محافل الشيخ» نعم، «كم محفلًا عنده؟» لا."""
+    t = " ".join((text or "").split())
+    if not t or len(t) > MAHAFIL_TEXT_MAX:
+        return False
+    if any(word in t for word in MAHAFIL_QUESTION_WORDS):
+        return False
+    return any(word in t for word in MAHAFIL_LIST_WORDS)
+
+
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def mahafil_from_text(message: Message, session: AsyncSession, db_user) -> None:
+    text = (message.text or "").strip()
+    if not is_mahafil_list_request(text):
+        raise SkipHandler  # ليس طلب قائمة: تبقى الرسالة للمساعد الذكي
+    view = await _sections_view(session, db_user, "minshawi")
+    if view is None:
+        raise SkipHandler
+    await record_event(session, db_user.id, "section_open", "mahafil:minshawi")
+    body, markup = view
+    await message.answer(body, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("q:mahfil:sec:"))
