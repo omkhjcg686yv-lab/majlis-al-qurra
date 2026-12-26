@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 
 from aiogram import BaseMiddleware
@@ -116,3 +117,4 @@ class AppMiddleware(BaseMiddleware):
             raise
         finally:
             await session.close()
+

@@ -199,6 +199,16 @@ async def check_user(bot: Bot, session: AsyncSession, user: User, now_utc: datet
     if settings.get("periodic_last_slot") == marker:
         return
 
+    # فترة بدأت قبل الإقلاع: تُستهلك بلا إرسال، فلا يبدو النشر سبامًا
+    from bot.scheduler import boot
+
+    slot_start = local_now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if boot.slot_is_catchup(slot_start, now_utc):
+        settings["periodic_last_slot"] = marker
+        user.settings_json = dict(settings)
+        await session.commit()
+        return
+
     # كابح صارم: مهما قررت الفترات، لا رسالة ثانية قبل 4 ساعات
     last_sent = _parse_utc(settings.get("periodic_last_sent_utc"))
     if last_sent is not None and (now_utc - last_sent) < PERIODIC_MIN_GAP:

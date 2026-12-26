@@ -278,3 +278,44 @@ async def test_invalid_timezone_does_not_break_notifications(session, user, monk
     for _ in range(5):
         await check_user(bot, session, user, now_utc)
     assert len([t for _, t in bot.sent if "أذكار الصباح" in t]) == 1
+
+
+async def test_no_catch_up_burst_right_after_a_restart(session, user, monkeypatch):
+    """إعادة النشر لا تُرسل كل تذكيرات اليوم دفعة واحدة."""
+    from datetime import datetime, timedelta, timezone as tz
+
+    from bot.scheduler import boot
+
+    now_utc = datetime(2026, 12, 26, 17, 0, tzinfo=tz.utc)
+    monkeypatch.setattr(boot, "BOOT_AT_UTC", now_utc)
+    bot = FakeBot()
+    user.notif_morning = True
+    user.notif_evening = True
+    user.notif_wird = True
+    await session.commit()
+    await check_user(bot, session, user, now_utc)
+    assert bot.sent == [], bot.sent
+
+    user.wird_reminder_time = "20:00"
+    user.last_sent_morning = None
+    user.last_sent_evening = None
+    user.last_sent_wird = None
+    user.settings_json = {}
+    await session.commit()
+    monkeypatch.setattr(boot, "BOOT_AT_UTC", now_utc - timedelta(minutes=1))
+    await check_user(bot, session, user, now_utc)
+    assert any("الورد اليومي" in text for _, text in bot.sent), bot.sent
+
+
+async def test_inspiration_slot_started_before_boot_is_not_sent(session, user, monkeypatch):
+    from datetime import datetime, timezone as tz
+
+    from bot.scheduler import boot, inspirations
+
+    now_utc = datetime.now(tz.utc)
+    monkeypatch.setattr(boot, "BOOT_AT_UTC", now_utc)
+    bot = FakeBot()
+    await inspirations.check_user(bot, session, user, now_utc)
+    assert bot.sent == []
+    # الفترة استُهلكت: لا إعادة محاولة كل دقيقة
+    assert (user.settings_json or {}).get("periodic_last_slot")

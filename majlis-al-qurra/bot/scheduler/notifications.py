@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database.models import DailyWird, User
+from bot.scheduler import boot
 from bot.services import prayer_service
 from bot.services.http import HttpError
 
@@ -55,6 +56,16 @@ def _safe_tz(tz_name: str | None) -> ZoneInfo:
         return ZoneInfo(tz_name or "Asia/Riyadh")
     except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("Asia/Riyadh")
+
+
+def _due_now(target: time, local_now: datetime) -> bool:
+    """حان وقت التذكير الآن، ولم يكن وقته قد فات قبل إقلاع البوت."""
+    slot_start = local_now.replace(
+        hour=target.hour, minute=target.minute, second=0, microsecond=0
+    )
+    if boot.slot_is_catchup(slot_start, local_now.astimezone(timezone.utc)):
+        return False
+    return local_now >= slot_start
 
 
 def _parse_hhmm(raw: str | None) -> time | None:
@@ -134,7 +145,7 @@ async def check_user(
         if (
             user.notif_morning
             and user.last_sent_morning != local_date
-            and local_now.time() >= MORNING_TARGET
+            and _due_now(MORNING_TARGET, local_now)
             and await claim("morning", NOTIF_MIN_GAP)
         ):
             user.last_sent_morning = local_date
@@ -144,7 +155,7 @@ async def check_user(
         if (
             user.notif_evening
             and user.last_sent_evening != local_date
-            and local_now.time() >= EVENING_TARGET
+            and _due_now(EVENING_TARGET, local_now)
             and await claim("evening", NOTIF_MIN_GAP)
         ):
             user.last_sent_evening = local_date
@@ -152,7 +163,7 @@ async def check_user(
             await _send_safe(bot, user.id, EVENING_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار"))
 
         wird_time = _parse_hhmm(user.wird_reminder_time) or time(17, 0)
-        if user.notif_wird and user.last_sent_wird != local_date and local_now.time() >= wird_time:
+        if user.notif_wird and user.last_sent_wird != local_date and _due_now(wird_time, local_now):
             wird = (
                 await session.execute(
                     select(DailyWird).where(DailyWird.user_id == user.id, DailyWird.day == local_date)
@@ -178,7 +189,7 @@ async def check_user(
         if (
             user.notif_night
             and user.last_sent_night != local_date
-            and local_now.time() >= NIGHT_TARGET
+            and _due_now(NIGHT_TARGET, local_now)
             and await claim("night", NOTIF_MIN_GAP)
         ):
             user.last_sent_night = local_date
