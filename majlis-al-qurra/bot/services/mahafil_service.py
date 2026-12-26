@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -189,16 +190,17 @@ async def set_default_section(session: AsyncSession, section: str) -> None:
 async def get_default_reciter(session: AsyncSession) -> str:
     """القارئ الذي تُنسب إليه الاستيرادات الجديدة."""
     setting = await session.get(AppSetting, DEFAULT_RECITER_KEY)
-    slug = reciter_slug(setting.value if setting else None)
-    return slug or DEFAULT_RECITER
+    value = setting.value if setting else None
+    raw = value.get("reciter") if isinstance(value, dict) else value
+    return reciter_slug(raw) or DEFAULT_RECITER
 
 
 async def set_default_reciter(session: AsyncSession, reciter: str) -> None:
     setting = await session.get(AppSetting, DEFAULT_RECITER_KEY)
     if setting is None:
-        session.add(AppSetting(key=DEFAULT_RECITER_KEY, value=reciter))
+        session.add(AppSetting(key=DEFAULT_RECITER_KEY, value={"reciter": reciter}))
     else:
-        setting.value = reciter
+        setting.value = {"reciter": reciter}
     await session.flush()
 
 
@@ -387,6 +389,60 @@ def load_seed(path: Path | None = None) -> list[dict]:
         entry["reciter"] = reciter_slug(item.get("reciter")) or fallback
         clean.append(entry)
     return clean
+
+
+SEED_STATE_KEY = "mahafil_seed_state"
+
+
+def seed_digest(path: Path | None = None) -> str:
+    """بصمة ملف البذرة: تغيّرها وحده يعني أن هناك ما يُدمج."""
+    target = path or SEED_PATH
+    try:
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+async def _seed_state(session: AsyncSession) -> dict:
+    setting = await session.get(AppSetting, SEED_STATE_KEY)
+    return dict(setting.value or {}) if setting else {}
+
+
+async def _save_seed_state(session: AsyncSession, digest: str, count: int) -> None:
+    setting = await session.get(AppSetting, SEED_STATE_KEY)
+    value = {"sha": digest, "count": count}
+    if setting is None:
+        session.add(AppSetting(key=SEED_STATE_KEY, value=value))
+    else:
+        setting.value = value
+    await session.flush()
+
+
+async def sync_seed(session: AsyncSession) -> dict:
+    """يدمج البذرة ويبني الفهرس إن لزم فقط.
+
+    الإقلاع العادي لا يعيد إدخال 2181 تسجيلًا ولا يعيد بناء فهرس السور:
+    إن كانت البصمة كما هي وعدد الصفوف كما تركناه، فالشغل مكتمل.
+    القاعدة الآمنة: جدول فارغ يُدمج دائمًا مهما كانت البصمة.
+    """
+    digest = seed_digest()
+    state = await _seed_state(session)
+    total = await count_recordings(session)
+    unchanged = bool(digest) and state.get("sha") == digest and state.get("count") == total
+    if total and unchanged:
+        return {"skipped": True, "total": total}
+    merged = await merge_seed(session)
+    rederived = await rederive_sections(session)
+    stats = await reindex_surahs(session)
+    await session.flush()
+    await _save_seed_state(session, digest, await count_recordings(session))
+    return {
+        "skipped": False,
+        "total": await count_recordings(session),
+        "merged": merged,
+        "rederived": rederived,
+        "index": stats,
+    }
 
 
 async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> dict:

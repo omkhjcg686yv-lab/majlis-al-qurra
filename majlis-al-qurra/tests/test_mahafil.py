@@ -427,3 +427,55 @@ async def test_ack_survives_a_stale_callback():
     await _ack(callback)
     await _ack(callback, "نص", alert=True)
     assert callback.calls == 2
+
+
+async def test_seed_sync_skips_when_nothing_changed(session, monkeypatch):
+    items = [
+        {"file_unique_id": "S1", "file_id": "FS1", "title": "سورة يس", "section": "radio",
+         "reciter": "الشيخ محمد صديق المنشاوي"}
+    ]
+    monkeypatch.setattr(mahafil_service, "load_seed", lambda path=None: items)
+    monkeypatch.setattr(mahafil_service, "seed_digest", lambda path=None: "digest-1")
+
+    first = await mahafil_service.sync_seed(session)
+    assert first["skipped"] is False and first["total"] == 1
+
+    second = await mahafil_service.sync_seed(session)
+    assert second["skipped"] is True and second["total"] == 1
+
+
+async def test_seed_sync_merges_an_empty_table_even_with_a_matching_hash(session, monkeypatch):
+    """قاعدة البيانات فُرّغت (نشر جديد): ندمج دائمًا مهما كانت البصمة."""
+    items = [
+        {"file_unique_id": "S2", "file_id": "FS2", "title": "سورة يس", "section": "radio",
+         "reciter": "الشيخ محمد صديق المنشاوي"}
+    ]
+    monkeypatch.setattr(mahafil_service, "load_seed", lambda path=None: items)
+    monkeypatch.setattr(mahafil_service, "seed_digest", lambda path=None: "digest-2")
+    await mahafil_service.sync_seed(session)
+
+    await mahafil_service.clear_recordings(session)
+    await session.commit()
+    again = await mahafil_service.sync_seed(session)
+    assert again["skipped"] is False
+    assert again["total"] == 1
+
+
+async def test_seed_sync_merges_when_the_seed_changes(session, monkeypatch):
+    one = [
+        {"file_unique_id": "S3", "file_id": "FS3", "title": "سورة يس", "section": "radio",
+         "reciter": "الشيخ محمد صديق المنشاوي"}
+    ]
+    two = one + [
+        {"file_unique_id": "S4", "file_id": "FS4", "title": "سورة الكهف", "section": "radio",
+         "reciter": "الشيخ محمود خليل الحصري"}
+    ]
+    current = {"items": one, "digest": "d1"}
+    monkeypatch.setattr(mahafil_service, "load_seed", lambda path=None: current["items"])
+    monkeypatch.setattr(mahafil_service, "seed_digest", lambda path=None: current["digest"])
+    await mahafil_service.sync_seed(session)
+
+    current["items"], current["digest"] = two, "d2"
+    again = await mahafil_service.sync_seed(session)
+    assert again["skipped"] is False
+    assert again["total"] == 2

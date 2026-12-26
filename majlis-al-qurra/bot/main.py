@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -61,16 +62,23 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     # بذرة المحافل الملتزمة في المستودع: تُدمج مع ما استُورد مباشرة، بلا وحدة تخزين
     from bot.services import mahafil_service
 
-    merged = await mahafil_service.merge_seed(session)
-    if merged["added"]:
-        logger.info("Mahafil seed merged: %s", merged)
-    rederived = await mahafil_service.rederive_sections(session)
-    if rederived:
-        logger.info("Mahafil sections re-derived from tags: %s", rederived)
-    # فهرس كل سورة يذكرها العنوان، لا السورة الأساسية فقط
-    index_stats = await mahafil_service.reindex_surahs(session)
-    if index_stats["indexed"]:
-        logger.info("Mahafil surah index built: %s", index_stats)
+    # الإقلاع العادي لا يعيد إدخال البذرة ولا بناء الفهرس إن لم تتغيّر
+    started = time.monotonic()
+    seed_state = await mahafil_service.sync_seed(session)
+    if seed_state["skipped"]:
+        logger.info(
+            "Mahafil seed unchanged (%s items): merge and index skipped in %.1fs",
+            seed_state["total"],
+            time.monotonic() - started,
+        )
+    else:
+        logger.info(
+            "Mahafil seed merged: %s · re-derived: %s · index: %s (%.1fs)",
+            seed_state["merged"],
+            seed_state["rederived"],
+            seed_state["index"],
+            time.monotonic() - started,
+        )
     await session.commit()
     from bot.services import actions_service
 
