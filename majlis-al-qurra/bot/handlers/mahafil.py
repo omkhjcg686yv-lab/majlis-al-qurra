@@ -328,16 +328,16 @@ async def send_mahfil(callback: CallbackQuery, session: AsyncSession, db_user) -
     try:
         recording_id = int(callback.data.rsplit(":", 1)[-1])
     except ValueError:
-        await callback.answer()
+        await _ack(callback)
         return
     row = await mahafil_service.get_recording(session, recording_id)
     if row is None:
-        await callback.answer("التسجيل غير موجود.", show_alert=True)
+        await _ack(callback, "التسجيل غير موجود.", alert=True)
         return
     if not row.file_id:
-        await callback.answer("هذا التسجيل يحتاج إعادة توجيه من المالك.", show_alert=True)
+        await _ack(callback, "هذا التسجيل يحتاج إعادة توجيه من المالك.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     try:
         await _send_recording(callback.message, row)
     except TelegramBadRequest as exc:
@@ -360,13 +360,13 @@ async def send_mahfil(callback: CallbackQuery, session: AsyncSession, db_user) -
 @router.callback_query(F.data == "q:mahfil:clear")
 async def ask_clear(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     total = await mahafil_service.count_recordings(session)
     if total == 0:
-        await callback.answer("لا توجد محافل لمسحها.", show_alert=True)
+        await _ack(callback, "لا توجد محافل لمسحها.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     kb = InlineKeyboardBuilder()
     kb.button(text="✅ نعم، امسح الكل", callback_data="q:mahfil:clear:yes")
     kb.button(text="❌ إلغاء", callback_data="q:mahafil:0")
@@ -381,10 +381,10 @@ async def ask_clear(callback: CallbackQuery, session: AsyncSession, db_user) -> 
 @router.callback_query(F.data == "q:mahfil:clear:yes")
 async def do_clear(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     removed = await mahafil_service.clear_recordings(session)
-    await callback.answer()
+    await _ack(callback)
     kb = InlineKeyboardBuilder()
     kb.button(text="🔙 رجوع", callback_data="q:mahafil:0")
     kb.button(text="🏠 الرئيسية", callback_data="menu:main")
@@ -431,6 +431,19 @@ def _page_row(prefix: str, page: int, pages: int) -> list:
     if page + 1 < pages:
         row.append(InlineKeyboardButton(text="➡️", callback_data=f"{prefix}:{page + 1}"))
     return row
+
+
+async def _ack(callback: CallbackQuery, text: str | None = None, *, alert: bool = False) -> None:
+    """يُجيب الزر دون أن يُسقط المعالج: زر قديم على رسالة عُدّلت قد يرفض الرد."""
+    try:
+        if text is None:
+            await callback.answer()
+        else:
+            await callback.answer(text, show_alert=alert)
+    except TelegramBadRequest:
+        pass
+    except Exception:  # noqa: BLE001
+        logger.debug("callback ack failed", exc_info=True)
 
 
 async def _safe_edit(callback: CallbackQuery, text: str, markup) -> None:
@@ -500,10 +513,15 @@ async def _sections_view(session: AsyncSession, db_user, slug: str):
 
     kb = InlineKeyboardBuilder()
     for key, count in counts:
-        kb.button(text=f"{_section_title(key)} ({count})", callback_data=f"q:mahfil:sec:{key}:0")
+        kb.button(
+            text=f"{_section_title(key)} ({count})",
+            callback_data=f"q:mahfil:sec:{slug}:{key}:0",
+        )
     kb.adjust(1)
     if total:
-        kb.row(InlineKeyboardButton(text="🔎 بحث بالسورة", callback_data="q:mahfil:find"))
+        kb.row(
+            InlineKeyboardButton(text="🔎 بحث بالسورة", callback_data=f"q:mahfil:find:{slug}")
+        )
     if owner and total:
         kb.row(
             InlineKeyboardButton(text="🔄 إعادة تصنيف", callback_data="q:mahfil:rederive"),
@@ -535,20 +553,20 @@ async def browse_sections(callback: CallbackQuery, session: AsyncSession, db_use
     """قائمة أقسام المصدر مع عدد كل قسم، ثم السور داخل القسم."""
     parts = callback.data.split(":")
     if len(parts) == 3:
-        await callback.answer()
+        await _ack(callback)
         await record_event(session, db_user.id, "section_open", "mahafil")
         text, markup = await _reciters_view(session, db_user)
         await _safe_edit(callback, text, markup)
         return
     if len(parts) != 4:
-        await callback.answer()
+        await _ack(callback)
         return
     _, _, slug, _page = parts
     view = await _sections_view(session, db_user, slug)
     if view is None:
-        await callback.answer("لا يوجد قسم محافل لهذا القارئ.", show_alert=True)
+        await _ack(callback, "لا يوجد قسم محافل لهذا القارئ.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     await record_event(session, db_user.id, "section_open", f"mahafil:{slug}")
     text, markup = view
     await _safe_edit(callback, text, markup)
@@ -591,14 +609,16 @@ async def mahafil_from_text(message: Message, session: AsyncSession, db_user) ->
 @router.callback_query(F.data.startswith("q:mahfil:sec:"))
 async def browse_surahs(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     parts = callback.data.split(":")
-    # توافق خلفي: q:mahfil:sec:<section>:<page> كان بلا قارئ
+    # بيانات قديمة بلا قارئ: نعرض شاشة القراء بدل نسبة التسجيلات إلى قارئ خاطئ
     if len(parts) == 5:
-        _, _, _, section, page_s = parts
-        reciter = DEFAULT_RECITER
-    elif len(parts) == 6:
+        await _ack(callback)
+        text, markup = await _reciters_view(session, db_user)
+        await _safe_edit(callback, text, markup)
+        return
+    if len(parts) == 6:
         _, _, _, reciter, section, page_s = parts
     else:
-        await callback.answer()
+        await _ack(callback)
         return
     try:
         page = int(page_s)
@@ -606,9 +626,9 @@ async def browse_surahs(callback: CallbackQuery, session: AsyncSession, db_user)
         page = 0
     rows = await mahafil_service.surah_counts(session, section, reciter=reciter)
     if not rows:
-        await callback.answer("هذا القسم فاضي.", show_alert=True)
+        await _ack(callback, "هذا القسم فاضي.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     pages = max(1, math.ceil(len(rows) / SURAH_PAGE_SIZE))
     page = max(0, min(page, pages - 1))
     chunk = rows[page * SURAH_PAGE_SIZE:(page + 1) * SURAH_PAGE_SIZE]
@@ -636,14 +656,16 @@ async def browse_surahs(callback: CallbackQuery, session: AsyncSession, db_user)
 @router.callback_query(F.data.startswith("q:mahfil:surah:"))
 async def browse_items(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     parts = callback.data.split(":")
-    # توافق خلفي: q:mahfil:surah:<section>:<surah>:<page> كان بلا قارئ
+    # بيانات قديمة بلا قارئ: شاشة القراء بدل نسبة خاطئة
     if len(parts) == 6:
-        _, _, _, section, surah_s, page_s = parts
-        reciter = DEFAULT_RECITER
-    elif len(parts) == 7:
+        await _ack(callback)
+        text, markup = await _reciters_view(session, db_user)
+        await _safe_edit(callback, text, markup)
+        return
+    if len(parts) == 7:
         _, _, _, reciter, section, surah_s, page_s = parts
     else:
-        await callback.answer()
+        await _ack(callback)
         return
     surah = int(surah_s) or None
     try:
@@ -654,9 +676,9 @@ async def browse_items(callback: CallbackQuery, session: AsyncSession, db_user) 
         session, reciter=reciter, section=section, surah=surah
     )
     if not total:
-        await callback.answer("لا توجد تسجيلات هنا.", show_alert=True)
+        await _ack(callback, "لا توجد تسجيلات هنا.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(0, min(page, pages - 1))
     rows = await mahafil_service.list_in(
@@ -704,7 +726,7 @@ async def ask_surah(callback: CallbackQuery, state: FSMContext) -> None:
     scope = parts[3] if len(parts) > 3 else "all"
     if scope != "all" and mahafil_for(scope) is None:
         scope = "all"
-    await callback.answer()
+    await _ack(callback)
     await state.set_state(MahafilStates.search_surah)
     await state.update_data(scope=scope)
     kb = InlineKeyboardBuilder()
@@ -786,11 +808,11 @@ async def surah_results_page(callback: CallbackQuery, session: AsyncSession, db_
     elif len(parts) == 6:
         _, _, _, scope, surah_s, page_s = parts
     else:
-        await callback.answer()
+        await _ack(callback)
         return
     if scope != "all" and mahafil_for(scope) is None:
         scope = "all"
-    await callback.answer()
+    await _ack(callback)
     await _show_surah_results(
         callback, session, int(surah_s), int(page_s), from_callback=True, scope=scope
     )
@@ -812,16 +834,18 @@ def _section_picker(prefix: str) -> InlineKeyboardBuilder:
 @router.callback_query(F.data.startswith("q:mahfil:mv:s:"))
 async def move_surah_pick(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     parts = callback.data.split(":")
     if len(parts) == 6:
-        # توافق خلفي: q:mahfil:mv:s:<section>:<surah>
-        _, _, _, _, section, surah_s = parts
-        reciter = DEFAULT_RECITER
+        # بيانات قديمة بلا قارئ: شاشة القراء بدل نقل يخص قارئًا خاطئًا
+        await _ack(callback)
+        text, markup = await _reciters_view(session, db_user)
+        await _safe_edit(callback, text, markup)
+        return
     else:
         _, _, _, _, reciter, section, surah_s = parts
-    await callback.answer()
+    await _ack(callback)
     await _safe_edit(
         callback,
         f"انقل <b>{html.escape(mahafil_service.surah_label(int(surah_s) or None))}</b> "
@@ -834,17 +858,19 @@ async def move_surah_pick(callback: CallbackQuery, session: AsyncSession, db_use
 @router.callback_query(F.data.startswith("q:mahfil:set:s:"))
 async def move_surah_apply(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     parts = callback.data.split(":")
     if len(parts) == 7:
-        # توافق خلفي: q:mahfil:set:s:<section>:<surah>:<new>
-        _, _, _, _, old_section, surah_s, new_section = parts
-        reciter = DEFAULT_RECITER
+        # بيانات قديمة بلا قارئ: لا نقل بلا قارئ محدد
+        await _ack(callback)
+        text, markup = await _reciters_view(session, db_user)
+        await _safe_edit(callback, text, markup)
+        return
     else:
         _, _, _, _, reciter, old_section, surah_s, new_section = parts
     if new_section not in mahafil_service.SECTIONS:
-        await callback.answer("قسم غير معروف.", show_alert=True)
+        await _ack(callback, "قسم غير معروف.", alert=True)
         return
     moved = await mahafil_service.set_section_for_surah(
         session,
@@ -853,7 +879,7 @@ async def move_surah_apply(callback: CallbackQuery, session: AsyncSession, db_us
         surah=int(surah_s) or None,
         new_section=new_section,
     )
-    await callback.answer(f"نُقل {moved} تسجيلًا.")
+    await _ack(callback, f"نُقل {moved} تسجيلًا.")
     await browse_surahs(
         _with_data(callback, f"q:mahfil:sec:{reciter}:{old_section}:0"), session, db_user
     )
@@ -862,9 +888,16 @@ async def move_surah_apply(callback: CallbackQuery, session: AsyncSession, db_us
 @router.callback_query(F.data.startswith("q:mahfil:mvi:"))
 async def move_item_pick(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
-    _, _, _, reciter, section, surah_s, page_s = callback.data.split(":")
+    parts = callback.data.split(":")
+    if len(parts) == 6:
+        # بيانات قديمة بلا قارئ: شاشة القراء بدل قائمة عناصر من قارئ خاطئ
+        await _ack(callback)
+        text, markup = await _reciters_view(session, db_user)
+        await _safe_edit(callback, text, markup)
+        return
+    _, _, _, reciter, section, surah_s, page_s = parts
     surah = int(surah_s) or None
     rows = await mahafil_service.list_in(
         session,
@@ -875,9 +908,9 @@ async def move_item_pick(callback: CallbackQuery, session: AsyncSession, db_user
         limit=PAGE_SIZE,
     )
     if not rows:
-        await callback.answer("لا توجد عناصر في هذه الصفحة.", show_alert=True)
+        await _ack(callback, "لا توجد عناصر في هذه الصفحة.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     kb = InlineKeyboardBuilder()
     for index, row in enumerate(rows, 1):
         label = row.title if len(row.title) <= 40 else row.title[:39] + "…"
@@ -890,14 +923,14 @@ async def move_item_pick(callback: CallbackQuery, session: AsyncSession, db_user
 @router.callback_query(F.data.startswith("q:mahfil:mv:i:"))
 async def move_item_section(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     recording_id = int(callback.data.rsplit(":", 1)[-1])
     row = await mahafil_service.get_recording(session, recording_id)
     if row is None:
-        await callback.answer("العنصر غير موجود.", show_alert=True)
+        await _ack(callback, "العنصر غير موجود.", alert=True)
         return
-    await callback.answer()
+    await _ack(callback)
     await _safe_edit(
         callback,
         f"انقل «{html.escape(row.title)}» إلى:",
@@ -908,25 +941,25 @@ async def move_item_section(callback: CallbackQuery, session: AsyncSession, db_u
 @router.callback_query(F.data.startswith("q:mahfil:set:i:"))
 async def move_item_apply(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     _, _, _, _, recording_id, new_section = callback.data.split(":")
     if new_section not in mahafil_service.SECTIONS:
-        await callback.answer("قسم غير معروف.", show_alert=True)
+        await _ack(callback, "قسم غير معروف.", alert=True)
         return
     ok = await mahafil_service.set_section_for_item(session, int(recording_id), new_section)
-    await callback.answer("تم النقل." if ok else "العنصر غير موجود.")
+    await _ack(callback, "تم النقل." if ok else "العنصر غير موجود.")
     await browse_sections(_with_data(callback, "q:mahafil:0"), session, db_user)
 
 
 @router.callback_query(F.data == "q:mahfil:rederive")
 async def rederive(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     if not is_owner(db_user.id):
-        await callback.answer("هذا الإجراء للمالك فقط.", show_alert=True)
+        await _ack(callback, "هذا الإجراء للمالك فقط.", alert=True)
         return
     fixed = await mahafil_service.rederive_sections(session)
     stats = await mahafil_service.reindex_surahs(session)
-    await callback.answer(
+    await _ack(callback, 
         f"أُعيد تصنيف {fixed} تسجيلًا، وفُهرس {stats['indexed']} ذكرًا لسورة."
     )
     await browse_sections(_with_data(callback, "q:mahafil:0"), session, db_user)

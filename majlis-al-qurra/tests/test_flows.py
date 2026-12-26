@@ -207,6 +207,76 @@ async def _add_husary(session_factory, count: int = 2) -> None:
         await s.commit()
 
 
+def _keyboard_calls(calls):
+    edits = [c for c in calls if isinstance(c, EditMessageText)]
+    assert edits, "لا شاشة"
+    rows = edits[-1].reply_markup.inline_keyboard
+    return (
+        edits[-1].text,
+        [b.callback_data for row in rows for b in row],
+        [b.text for row in rows for b in row],
+    )
+
+
+async def _walk_to_first_audio(dp, bot, reciter: str, section: str) -> str:
+    """يمشي: قارئ ← قسم ← سورة ← أول عنصر، ويعيد file_id الذي أُرسل."""
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"q:mahafil:{reciter}:0", update_id=80))
+    _, cbs, _ = _keyboard_calls(bot.session.calls)
+    sections = [c for c in cbs if (c or "").startswith("q:mahfil:sec:")]
+    assert sections, cbs
+    assert all(c.split(":")[3] == reciter for c in sections), sections
+    target = next(c for c in sections if f":{section}:" in c)
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, target, update_id=81))
+    text, cbs, _ = _keyboard_calls(bot.session.calls)
+    surahs = [c for c in cbs if (c or "").startswith("q:mahfil:surah:")]
+    assert surahs, cbs
+    assert all(c.split(":")[3] == reciter for c in surahs), surahs
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, surahs[0], update_id=82))
+    _, cbs, _ = _keyboard_calls(bot.session.calls)
+    plays = [c for c in cbs if (c or "").startswith("q:mahfil:play:")]
+    assert plays, cbs
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, plays[0], update_id=83))
+    audios = [c for c in bot.session.calls if isinstance(c, SendAudio)]
+    assert audios, "لم يُرسل صوت"
+    return audios[-1].audio
+
+
+async def test_husary_browse_serves_only_husary(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await _add_husary(session_factory)
+    served = await _walk_to_first_audio(dp, bot, "husary", "murattal")
+    assert served.startswith("HU"), served
+
+
+async def test_minshawi_browse_serves_only_minshawi(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await _add_husary(session_factory)
+    served = await _walk_to_first_audio(dp, bot, "minshawi", "hafalat")
+    assert served.startswith("F-A"), served
+
+
+async def test_old_section_callback_never_shows_the_wrong_reciter(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await _add_husary(session_factory)
+    bot.session.calls.clear()
+    # بيانات قديمة بلا قارئ: يجب أن تعود إلى شاشة القراء لا إلى المنشاوي
+    await dp.feed_update(bot, _callback_update(8001, "q:mahfil:sec:unsorted:0", update_id=90))
+    text, cbs, labels = _keyboard_calls(bot.session.calls)
+    assert "اختر القارئ" in text, text
+    assert "q:mahafil:husary:0" in cbs and "q:mahafil:minshawi:0" in cbs
+    assert not any("تسجيلًا في" in label for label in labels)
+
+
 async def test_mahafil_reciters_screen_lists_both(dp, bot, session_factory):
     await _seed(session_factory)
     await _add_grouped(session_factory)
@@ -945,17 +1015,17 @@ async def test_owner_imports_audio_and_it_appears_in_the_section(dp, bot, sessio
         for b in row
         if (b.callback_data or "").startswith("q:mahfil:sec:")
     ]
-    assert "q:mahfil:sec:unsorted:0" in sections
+    assert "q:mahfil:sec:minshawi:unsorted:0" in sections
 
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:unsorted:0", update_id=2011))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:minshawi:unsorted:0", update_id=2011))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     assert edits
     surah_labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
     assert any("سورة يوسف" in x for x in surah_labels), surah_labels
 
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:unsorted:12:0", update_id=2012))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:minshawi:unsorted:12:0", update_id=2012))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     play = [
         b.callback_data
@@ -1052,15 +1122,15 @@ async def test_mahafil_sections_list_shows_counts(dp, bot, session_factory):
     assert any("محافل وتلاوات خارجية (3)" in x for x in labels), labels
     assert any("التلاوات الإذاعية (1)" in x for x in labels)
     assert any("غير مصنّف (1)" in x for x in labels)
-    assert "q:mahfil:sec:hafalat:0" in callbacks
-    assert "q:mahfil:find" in callbacks
+    assert "q:mahfil:sec:minshawi:hafalat:0" in callbacks
+    assert "q:mahfil:find:minshawi" in callbacks
 
 
 async def test_mahafil_surahs_inside_a_section(dp, bot, session_factory):
     await _seed(session_factory)
     await _add_grouped(session_factory)
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:hafalat:0", update_id=401))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:minshawi:hafalat:0", update_id=401))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     assert edits
     labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
@@ -1074,7 +1144,7 @@ async def test_mahafil_items_inside_a_surah(dp, bot, session_factory):
     await _seed(session_factory)
     await _add_grouped(session_factory)
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:hafalat:2:0", update_id=402))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:minshawi:hafalat:2:0", update_id=402))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     assert edits
     play = [b for row in edits[-1].reply_markup.inline_keyboard for b in row
@@ -1125,7 +1195,7 @@ async def test_owner_moves_a_whole_surah(dp, bot, session_factory):
     await _add_grouped(session_factory)
     bot.session.calls.clear()
     await dp.feed_update(
-        bot, _callback_update(7001, "q:mahfil:set:s:hafalat:2:radio", update_id=407)
+        bot, _callback_update(7001, "q:mahfil:set:s:minshawi:hafalat:2:radio", update_id=407)
     )
     async with session_factory() as s:
         rows = list((await s.execute(select(MahfilRecording).where(
@@ -1158,7 +1228,7 @@ async def test_non_owner_cannot_move_items(dp, bot, session_factory):
     await _add_grouped(session_factory)
     bot.session.calls.clear()
     await dp.feed_update(
-        bot, _callback_update(8001, "q:mahfil:set:s:hafalat:2:radio", update_id=409)
+        bot, _callback_update(8001, "q:mahfil:set:s:minshawi:hafalat:2:radio", update_id=409)
     )
     answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
     assert answers and "للمالك" in (answers[-1].text or "")

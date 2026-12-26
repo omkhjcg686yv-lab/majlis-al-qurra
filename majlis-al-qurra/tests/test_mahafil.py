@@ -407,3 +407,23 @@ async def test_reindex_indexes_second_surah_and_fixes_ranges(session):
     assert (row.ayah_from, row.ayah_to) == (None, None)  # التاريخ لم يبق نطاقًا
     assert await svc.count_for_surah(session, 1) == 1
     assert await svc.count_for_surah(session, 2) == 1  # البقرة مذكورة فتُوجد بالبحث
+
+
+async def test_ack_survives_a_stale_callback():
+    """زر على رسالة عُدّلت قد يرفض الرد؛ لا يسقط المعالج بسببه."""
+    from aiogram.exceptions import TelegramBadRequest
+
+    from bot.handlers.mahafil import _ack
+
+    class StaleCallback:
+        def __init__(self):
+            self.calls = 0
+
+        async def answer(self, *args, **kwargs):
+            self.calls += 1
+            raise TelegramBadRequest(method=None, message="Encrypted data invalid")
+
+    callback = StaleCallback()
+    await _ack(callback)
+    await _ack(callback, "نص", alert=True)
+    assert callback.calls == 2
