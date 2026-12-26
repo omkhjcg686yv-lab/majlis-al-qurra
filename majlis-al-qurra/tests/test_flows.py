@@ -131,8 +131,8 @@ async def test_start_creates_user_and_shows_menu(dp, bot, session_factory):
     assert sends
     markup = sends[-1].reply_markup
     labels = [b.text for row in markup.inline_keyboard for b in row]
-    assert any("القرآن الكريم" in x for x in labels)
-    assert any("المصحف الشريف" in x for x in labels)
+    assert any("القرآن والتلاوات" in x for x in labels)
+    assert any("محافل القراء" in x for x in labels)
     assert any("حسابي وإعداداتي" in x for x in labels)
     # non-owner doesn't see owner panel
     assert not any("لوحة المالك" in x for x in labels)
@@ -332,6 +332,78 @@ async def test_surah_search_scoped_per_reciter(dp, bot, session_factory):
     assert "4 تسجيلًا" in sends[-1].text, sends[-1].text
 
 
+async def test_main_menu_is_a_grid_of_at_most_eight_entries(dp, bot):
+    from bot.keyboards.common import MENU_GROUPS
+
+    await dp.feed_update(bot, _message_update(8001, "/start", update_id=701))
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    rows = sends[-1].reply_markup.inline_keyboard
+    assert len(MENU_GROUPS) <= 8
+    assert all(len(row) <= 2 for row in rows), [len(r) for r in rows]
+    assert len(rows) <= 4, [len(r) for r in rows]
+    labels = [b.text for row in rows for b in row]
+    assert len(labels) == len(MENU_GROUPS)
+
+
+async def test_owner_panel_is_last_and_alone(dp, bot):
+    await dp.feed_update(bot, _message_update(7001, "/start", update_id=702))
+    sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
+    rows = sends[-1].reply_markup.inline_keyboard
+    assert len(rows[-1]) == 1 and "لوحة المالك" in rows[-1][0].text
+
+
+async def test_every_old_section_is_still_reachable_from_the_menu(dp, bot, session_factory):
+    from bot.keyboards.common import MENU_GROUPS
+
+    reachable = set()
+    for group in MENU_GROUPS:
+        if group.get("direct"):
+            reachable.add(group["direct"])
+        else:
+            reachable |= {data for _, data in group["items"]}
+    assert {
+        "m:quran", "m:mushaf", "m:radio", "m:adhkar", "m:hadith", "m:haram",
+        "m:assistant", "m:prayer", "m:tasbih", "m:library", "m:research",
+        "m:community", "m:favorites", "m:more", "m:account",
+    } <= reachable
+    assert "q:mahafil:0" in reachable
+
+
+async def test_group_screens_have_back_and_home_in_the_same_place(dp, bot):
+    from bot.keyboards.common import MENU_GROUPS
+
+    for group in MENU_GROUPS:
+        if group.get("direct"):
+            continue
+        bot.session.calls.clear()
+        await dp.feed_update(
+            bot, _callback_update(8001, f"m:group:{group['key']}", update_id=703)
+        )
+        text, cbs, labels = _keyboard_calls(bot.session.calls)
+        assert "›" in text, text
+        assert cbs[-2:] == ["menu:main", "menu:main"], cbs
+        assert labels[-2:] == ["🔙 رجوع", "🏠 الرئيسية"], labels
+
+
+async def test_section_homes_always_offer_a_way_out(dp, bot, session_factory):
+    await _seed(session_factory)
+    for cb in [
+        "m:quran", "m:mushaf", "m:radio", "m:adhkar", "m:hadith", "m:haram",
+        "m:tasbih", "m:library", "m:research", "m:community", "m:favorites",
+        "m:account", "m:more", "q:mahafil:0",
+    ]:
+        bot.session.calls.clear()
+        await dp.feed_update(bot, _callback_update(8001, cb, update_id=704))
+        edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+        sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+        shown = edits or sends
+        assert shown, f"no screen for {cb}"
+        markup = shown[-1].reply_markup
+        assert markup is not None, cb
+        datas = [b.callback_data for row in markup.inline_keyboard for b in row]
+        assert "menu:main" in datas, f"{cb} بلا مخرج إلى الرئيسية: {datas}"
+
+
 async def test_main_menu_has_a_mahafil_shortcut(dp, bot):
     await dp.feed_update(bot, _message_update(8001, "/start", update_id=31))
     sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
@@ -342,8 +414,8 @@ async def test_main_menu_has_a_mahafil_shortcut(dp, bot):
     ]
     mahafil = [data for text, data in pairs if "محافل" in text]
     assert mahafil == ["q:mahafil:0"]
-    # بقية الأقسام كما هي
-    assert any("القرآن الكريم" in text for text, _ in pairs)
+    # بقية المجموعات كما هي
+    assert any("القرآن والتلاوات" in text for text, _ in pairs)
 
 
 async def test_mahafil_shortcut_opens_the_section(dp, bot, session_factory):

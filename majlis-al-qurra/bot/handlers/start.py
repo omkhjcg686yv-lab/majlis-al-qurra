@@ -8,7 +8,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.keyboards.common import main_menu
+from bot.keyboards.common import group_view, main_menu
 from bot.services import ads_service, points_service
 from bot.services.stats_service import record_event
 
@@ -20,9 +20,9 @@ WELCOME_TEXT = (
     "🕌 <b>مجلس القراء | Majlis Al-Qurra</b>\n"
     "<i>رفيقك في القرآن والذكر والعلم</i>\n\n"
     "مرحبًا بك {name} 👋\n"
-    "اختر القسم الذي تريده من القائمة:\n"
-    "📖 القرآن الكريم • 📚 المصحف • 📻 الإذاعة • 🌙 الأذكار • 📜 الحديث • 🕋 الحرم المكي\n"
-    "🤖 المساعد الذكي • 🕌 مواقيت الصلاة • 📿 المسبحة • 🎓 المكتبة • 👥 المجتمع"
+    "اختر من القائمة، وكل شاشة فيها الرجوع والرئيسية في نفس المكان:\n"
+    "📖 القرآن والتلاوات • 🕌 محافل القراء • 📜 الحديث • 🌙 الأذكار والورد\n"
+    "🕋 الصلاة والحرم • 🎓 المكتبة والأدوات • ❤️ المفضلة • ⚙️ حسابي"
 )
 
 
@@ -115,6 +115,22 @@ async def cmd_cancel(message: Message, session: AsyncSession, db_user, state) ->
 async def cb_main_menu(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     await callback.answer()
     text, markup = await menu_view(session, db_user)
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except Exception:  # الرسالة قديمة أو غير قابلة للتعديل
+        await callback.message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("m:group:"))
+async def cb_menu_group(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    """شاشة مجموعة من القائمة: أعضاؤها، وأثر تنقل، ورجوع وبيت في موضعهما."""
+    await callback.answer()
+    key = callback.data.split(":", 2)[2]
+    view = group_view(key, db_user.id)
+    if view is None:
+        text, markup = await menu_view(session, db_user)
+    else:
+        text, markup = view
     try:
         await callback.message.edit_text(text, reply_markup=markup)
     except Exception:  # الرسالة قديمة أو غير قابلة للتعديل

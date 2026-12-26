@@ -30,16 +30,113 @@ SECTION_TITLES: dict[str, str] = {key: title for key, title, _ in SECTIONS}
 MAHAFIL_SHORTCUT = "q:mahafil:0"
 
 
+MENU_GROUPS: list[dict] = [
+    {
+        "key": "quran",
+        "title": "📖 القرآن والتلاوات",
+        "items": [
+            ("📖 القرآن الكريم", "m:quran"),
+            ("📚 المصحف الشريف", "m:mushaf"),
+            ("📻 إذاعة القرآن", "m:radio"),
+        ],
+    },
+    # المحافل تبقى ضغطة واحدة: 2181 تسجيلًا لا تُخفى خلف قائمة
+    {"key": "mahafil", "title": "🕌 محافل القراء", "direct": "q:mahafil:0"},
+    {"key": "hadith", "title": "📜 الحديث الشريف", "direct": "m:hadith"},
+    {
+        "key": "adhkar",
+        "title": "🌙 الأذكار والورد",
+        "items": [
+            ("🌙 الأذكار والورد اليومي", "m:adhkar"),
+            ("📿 المسبحة الإلكترونية", "m:tasbih"),
+        ],
+    },
+    {
+        "key": "worship",
+        "title": "🕋 الصلاة والحرم",
+        "items": [
+            ("🕌 مواقيت الصلاة", "m:prayer"),
+            ("🕋 الحرم المكي", "m:haram"),
+        ],
+    },
+    {
+        "key": "library",
+        "title": "🎓 المكتبة والأدوات",
+        "items": [
+            ("🎓 المكتبة الإسلامية", "m:library"),
+            ("📝 ملف بحث بالنقاط", "m:research"),
+            ("✨ المزيد — 44 إضافة", "m:more"),
+            ("👥 مجتمع القراء", "m:community"),
+        ],
+    },
+    {"key": "favorites", "title": "❤️ المفضلة", "direct": "m:favorites"},
+    {
+        "key": "account",
+        "title": "⚙️ حسابي وإعداداتي",
+        "items": [
+            ("⚙️ حسابي وإعداداتي", "m:account"),
+            ("🤖 المساعد الذكي", "m:assistant"),
+        ],
+    },
+]
+
+MENU_BY_KEY: dict[str, dict] = {group["key"]: group for group in MENU_GROUPS}
+
+# سطر التنقل الموحّد: نفس الموضع في كل شاشة
+BACK_TEXT = "🔙 رجوع"
+HOME_TEXT = "🏠 الرئيسية"
+
+
+def crumb(*parts: str) -> str:
+    """أثر التنقل أعلى عنوان الشاشة: أين هو الآن ومن أين جاء."""
+    return " › ".join(part for part in parts if part)
+
+
+def nav_row(back: str = "menu:main") -> list[InlineKeyboardButton]:
+    """صف التنقل الثابت: الرجوع ثم الرئيسية، في آخر الشاشة دائمًا."""
+    return [
+        InlineKeyboardButton(text=BACK_TEXT, callback_data=back),
+        InlineKeyboardButton(text=HOME_TEXT, callback_data="menu:main"),
+    ]
+
+
+def page_row(prefix: str, page: int, pages: int) -> list[InlineKeyboardButton]:
+    """صف التقليب الموحّد: الأسهم في نفس المكان وصيغة العدّاد نفسها."""
+    row: list[InlineKeyboardButton] = []
+    if page > 0:
+        row.append(InlineKeyboardButton(text="⬅️", callback_data=f"{prefix}:{page - 1}"))
+    row.append(InlineKeyboardButton(text=f"{page + 1}/{max(pages, 1)}", callback_data="noop"))
+    if page + 1 < pages:
+        row.append(InlineKeyboardButton(text="➡️", callback_data=f"{prefix}:{page + 1}"))
+    return row
+
+
 def main_menu(user_id: int) -> InlineKeyboardMarkup:
+    """ثمانية مداخل على الأكثر، اثنان في كل صف، ولوحة المالك وحدها آخرًا."""
     kb = InlineKeyboardBuilder()
-    for _, title, data in SECTIONS:
-        kb.button(text=title, callback_data=data)
+    for group in MENU_GROUPS:
+        kb.button(
+            text=group["title"],
+            callback_data=group.get("direct") or f"m:group:{group['key']}",
+        )
     kb.adjust(2)
-    # اختصار المحافل: ضغطة واحدة بدل المرور بالقرآن الكريم
-    kb.row(InlineKeyboardButton(text="🕌 محافل القراء", callback_data=MAHAFIL_SHORTCUT))
     if is_owner(user_id):
         kb.row(InlineKeyboardButton(text="👑 لوحة المالك", callback_data="adm:home"))
     return kb.as_markup()
+
+
+def group_view(key: str, user_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    """شاشة مجموعة: عنوان بأثر تنقل، أعضاؤها اثنان في صف، ثم الرجوع والرئيسية."""
+    group = MENU_BY_KEY.get(key)
+    if group is None:
+        return None
+    kb = InlineKeyboardBuilder()
+    for title, data in group["items"]:
+        kb.button(text=title, callback_data=data)
+    kb.adjust(2)
+    kb.row(*nav_row("menu:main"))
+    text = f"{crumb(HOME_TEXT, group['title'])}\n\nاختر ما تريد:"
+    return text, kb.as_markup()
 
 
 def back_home(callback_data: str = "menu:main") -> InlineKeyboardMarkup:
