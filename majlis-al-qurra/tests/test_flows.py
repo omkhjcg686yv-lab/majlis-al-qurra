@@ -807,6 +807,25 @@ async def test_owner_imports_audio_and_it_appears_in_the_section(dp, bot, sessio
     await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=201))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     assert edits and "عدد المحافل" in edits[-1].text
+    # بلا وسم: يظهر تحت «غير مصنّف»، ثم سورة يوسف، ثم العنصر نفسه
+    sections = [
+        b.callback_data
+        for row in edits[-1].reply_markup.inline_keyboard
+        for b in row
+        if (b.callback_data or "").startswith("q:mahfil:sec:")
+    ]
+    assert "q:mahfil:sec:unsorted:0" in sections
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:unsorted:0", update_id=2011))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    surah_labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any("سورة يوسف" in x for x in surah_labels), surah_labels
+
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:unsorted:12:0", update_id=2012))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
     play = [
         b.callback_data
         for row in edits[-1].reply_markup.inline_keyboard
@@ -861,24 +880,157 @@ async def _add_recordings(session_factory, count: int) -> None:
         await s.commit()
 
 
-async def test_mahafil_pagination_shows_six_per_page(dp, bot, session_factory):
+async def _add_grouped(session_factory):
+    """بيانات مصنّفة: قسم ثم سورة، لعناصر التصفح والبحث."""
+    from bot.database.models import MahfilRecording
+    spec = [
+        ("A1", "hafalat", 2, 183, "سورة البقرة ١٨٣–١٨٩"),
+        ("A2", "hafalat", 2, 255, "سورة البقرة ٢٥٥"),
+        ("A3", "hafalat", 12, 1, "سورة يوسف ١"),
+        ("A4", "radio", 12, 1, "سورة يوسف — إذاعي"),
+        ("A5", "video", 18, 1, "سورة الكهف مرئية"),
+        ("A6", "unsorted", None, None, "تلاوة بلا عنوان"),
+    ]
+    async with session_factory() as s:
+        for unique, section, surah, ayah, title in spec:
+            s.add(MahfilRecording(
+                file_unique_id=unique,
+                file_id=f"F-{unique}",
+                title=title,
+                media_kind="audio",
+                section=section,
+                surah_number=surah,
+                ayah_from=ayah,
+            ))
+        await s.commit()
+
+
+async def test_mahafil_sections_list_shows_counts(dp, bot, session_factory):
     await _seed(session_factory)
-    await _add_recordings(session_factory, 8)
-
+    await _add_grouped(session_factory)
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=203))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:0", update_id=400))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
-    play = [b for row in edits[-1].reply_markup.inline_keyboard for b in row
-            if (b.callback_data or "").startswith("q:mahfil:play:")]
-    assert len(play) == 6
-    assert "1/2" in edits[-1].text
+    assert edits
+    labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any("محافل وتلاوات خارجية (3)" in x for x in labels), labels
+    assert any("التلاوات الإذاعية (1)" in x for x in labels)
+    assert any("غير مصنّف (1)" in x for x in labels)
+    assert "q:mahfil:sec:hafalat:0" in callbacks
+    assert "q:mahfil:find" in callbacks
 
+
+async def test_mahafil_surahs_inside_a_section(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
     bot.session.calls.clear()
-    await dp.feed_update(bot, _callback_update(7001, "q:mahafil:minshawi:1", update_id=204))
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:sec:hafalat:0", update_id=401))
     edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any("سورة البقرة (2)" in x for x in labels), labels
+    assert any("سورة يوسف (1)" in x for x in labels)
+    assert "q:mahfil:surah:hafalat:2:0" in callbacks
+
+
+async def test_mahafil_items_inside_a_surah(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:surah:hafalat:2:0", update_id=402))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
     play = [b for row in edits[-1].reply_markup.inline_keyboard for b in row
             if (b.callback_data or "").startswith("q:mahfil:play:")]
     assert len(play) == 2
+    # المالك يرى أدوات تصحيح القسم
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any((c or "").startswith("q:mahfil:mv:s:") for c in callbacks)
+    assert any((c or "").startswith("q:mahfil:mvi:") for c in callbacks)
+
+
+async def test_search_by_surah_name_without_diacritics(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:find", update_id=403))
+    answers = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert answers and "اسم السورة" in (answers[-1].text or "")
+
+    bot.session.calls.clear()
+    # بلا تشكيل وبهاء بدل تاء مربوطة
+    await dp.feed_update(bot, _message_update(7001, "البقره", update_id=404))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends, "لم تُعرض نتائج البحث"
+    text = sends[-1].text or ""
+    assert "البقرة" in text and "2" in text
+    play = [b for row in sends[-1].reply_markup.inline_keyboard for b in row
+            if (b.callback_data or "").startswith("q:mahfil:play:")]
+    assert len(play) == 2
+
+
+async def test_search_finds_a_surah_across_sections(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:find", update_id=405))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "يوسف", update_id=406))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    labels = [b.text for row in sends[-1].reply_markup.inline_keyboard for b in row]
+    assert any("الإذاعية" in x for x in labels), labels  # عنصر من قسم آخر
+
+
+async def test_owner_moves_a_whole_surah(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(
+        bot, _callback_update(7001, "q:mahfil:set:s:hafalat:2:radio", update_id=407)
+    )
+    async with session_factory() as s:
+        rows = list((await s.execute(select(MahfilRecording).where(
+            MahfilRecording.surah_number == 2))).scalars().all())
+    assert {r.section for r in rows} == {"radio"}
+
+
+async def test_owner_moves_a_single_item(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording).where(
+            MahfilRecording.file_unique_id == "A1"))).scalar_one()
+        rid = row.id
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, f"q:mahfil:set:i:{rid}:video", update_id=408))
+    async with session_factory() as s:
+        row = await s.get(MahfilRecording, rid)
+        assert row.section == "video"
+
+
+async def test_non_owner_cannot_move_items(dp, bot, session_factory):
+    from sqlalchemy import select
+    from bot.database.models import MahfilRecording
+
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(
+        bot, _callback_update(8001, "q:mahfil:set:s:hafalat:2:radio", update_id=409)
+    )
+    answers = [c for c in bot.session.calls if isinstance(c, AnswerCallbackQuery)]
+    assert answers and "للمالك" in (answers[-1].text or "")
+    async with session_factory() as s:
+        rows = list((await s.execute(select(MahfilRecording).where(
+            MahfilRecording.surah_number == 2))).scalars().all())
+    assert {r.section for r in rows} == {"hafalat"}
 
 
 async def test_mahfil_play_sends_the_stored_reference(dp, bot, session_factory):

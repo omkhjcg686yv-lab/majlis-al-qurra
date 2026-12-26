@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.content.surahs import SURAHS
+from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
 from bot.database.models import AppSetting, MahfilRecording
 
 RECITER_TITLE = "الشيخ محمد صديق المنشاوي"
@@ -386,3 +386,158 @@ async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> 
             known += 1
     await session.flush()
     return {"added": added, "known": known}
+
+
+# ---------------------------------------------------------------------------
+# التصفح: أقسام ثم سور ثم عناصر
+# ---------------------------------------------------------------------------
+
+_DIACRITICS_RE = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
+
+
+def strip_diacritics(text: str) -> str:
+    """إزالة التشكيل والتطويل للمطابقة فقط."""
+    return _DIACRITICS_RE.sub("", text or "")
+
+
+def surah_number_from_text(text: str) -> int | None:
+    """رقم السورة من اسمها مكتوبًا، مع أو بدون تشكيل أو «ال» أو همزات."""
+    cleaned = _normalise(strip_diacritics(text or "")).strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit() and 1 <= int(cleaned) <= 114:
+        return int(cleaned)
+    best = None
+    for name, number in _SURAH_NAME_TO_NUMBER.items():
+        candidate = _normalise(strip_diacritics(name))
+        if candidate and candidate in cleaned:
+            if best is None or len(candidate) > best[0]:
+                best = (len(candidate), number)
+    return best[1] if best else None
+
+
+def surah_label(number: int | None) -> str:
+    if number is None:
+        return "بلا سورة"
+    surah = SURAH_BY_NUMBER.get(number)
+    return f"سورة {surah.name}" if surah else f"سورة {number}"
+
+
+async def section_counts(session: AsyncSession) -> list[tuple[str, int]]:
+    """عدد العناصر في كل قسم، بترتيب أقسام المصدر ثم ما لا قسم له."""
+    rows = (
+        await session.execute(
+            select(MahfilRecording.section, func.count(MahfilRecording.id)).group_by(
+                MahfilRecording.section
+            )
+        )
+    ).all()
+    counts = {section: int(total) for section, total in rows}
+    ordered = [(key, counts[key]) for key in SECTIONS if counts.get(key)]
+    for key, total in counts.items():
+        if key not in SECTIONS and total:
+            ordered.append((key, total))
+    return ordered
+
+
+async def surah_counts(session: AsyncSession, section: str) -> list[tuple[int | None, int]]:
+    rows = (
+        await session.execute(
+            select(MahfilRecording.surah_number, func.count(MahfilRecording.id))
+            .where(MahfilRecording.section == section)
+            .group_by(MahfilRecording.surah_number)
+            .order_by(MahfilRecording.surah_number.is_(None), MahfilRecording.surah_number)
+        )
+    ).all()
+    return [(surah, int(total)) for surah, total in rows]
+
+
+def _scope(section: str | None, surah: int | None):
+    conditions = []
+    if section is not None:
+        conditions.append(MahfilRecording.section == section)
+    if surah is not None:
+        conditions.append(MahfilRecording.surah_number == surah)
+    return conditions
+
+
+async def count_in(
+    session: AsyncSession, *, section: str | None = None, surah: int | None = None
+) -> int:
+    query = select(func.count(MahfilRecording.id))
+    for condition in _scope(section, surah):
+        query = query.where(condition)
+    return (await session.execute(query)).scalar_one()
+
+
+async def list_in(
+    session: AsyncSession,
+    *,
+    section: str | None = None,
+    surah: int | None = None,
+    offset: int = 0,
+    limit: int = 6,
+) -> list[MahfilRecording]:
+    query = select(MahfilRecording)
+    for condition in _scope(section, surah):
+        query = query.where(condition)
+    query = (
+        query.order_by(
+            MahfilRecording.surah_number.is_(None),
+            MahfilRecording.surah_number,
+            MahfilRecording.ayah_from.is_(None),
+            MahfilRecording.ayah_from,
+            MahfilRecording.id,
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+    return list((await session.execute(query)).scalars().all())
+
+
+async def set_section_for_item(session: AsyncSession, recording_id: int, section: str) -> bool:
+    row = await session.get(MahfilRecording, int(recording_id))
+    if row is None:
+        return False
+    row.section = section
+    await session.flush()
+    return True
+
+
+async def set_section_for_surah(
+    session: AsyncSession, *, section: str, surah: int | None, new_section: str
+) -> int:
+    query = select(MahfilRecording).where(MahfilRecording.section == section)
+    if surah is None:
+        query = query.where(MahfilRecording.surah_number.is_(None))
+    else:
+        query = query.where(MahfilRecording.surah_number == surah)
+    rows = list((await session.execute(query)).scalars().all())
+    for row in rows:
+        row.section = new_section
+    await session.flush()
+    return len(rows)
+
+
+async def rederive_sections(session: AsyncSession) -> int:
+    """يعيد تصنيف ما لم يُصنَّف من هاشتاقات المصدر وعنوانه.
+
+    ما رُفع قبل وجود عمود القسم يبقى بلا قسم؛ الهاشتاق هو ما يضعه في مكانه
+    الصحيح بأثر رجعي، وما لا يتضح يبقى «غير مصنّف» بدل تخمين خاطئ.
+    """
+    rows = list(
+        (
+            await session.execute(
+                select(MahfilRecording).where(MahfilRecording.section == "unsorted")
+            )
+        ).scalars().all()
+    )
+    fixed = 0
+    for row in rows:
+        text = " ".join([row.hashtags or "", row.title or ""]).strip()
+        inferred = infer_section(text, "unsorted")
+        if inferred != "unsorted":
+            row.section = inferred
+            fixed += 1
+    await session.flush()
+    return fixed

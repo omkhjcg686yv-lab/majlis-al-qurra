@@ -64,6 +64,9 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     merged = await mahafil_service.merge_seed(session)
     if merged["added"]:
         logger.info("Mahafil seed merged: %s", merged)
+    rederived = await mahafil_service.rederive_sections(session)
+    if rederived:
+        logger.info("Mahafil sections re-derived from tags: %s", rederived)
     await session.commit()
     from bot.services import actions_service
 

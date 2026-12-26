@@ -190,3 +190,54 @@ def test_load_seed_survives_a_bad_file(tmp_path):
     assert mahafil_service.load_seed(good)[0]["file_unique_id"] == "A"
 
     assert mahafil_service.load_seed(tmp_path / "missing.json") == []
+
+
+def test_surah_number_from_text_handles_arabic_forms():
+    assert mahafil_service.surah_number_from_text("يوسف") == 12
+    assert mahafil_service.surah_number_from_text("سُورَةُ يُوسُفَ") == 12
+    assert mahafil_service.surah_number_from_text("البقره") == 2
+    assert mahafil_service.surah_number_from_text("الكهف") == 18
+    assert mahafil_service.surah_number_from_text("٣٦") == 36
+    assert mahafil_service.surah_number_from_text("لا شيء هنا") is None
+    assert mahafil_service.surah_number_from_text("") is None
+
+
+async def test_rederive_places_unsorted_rows_by_their_tags(session):
+    cases = [
+        ("T1", ["إذاعة", "تلاوات"], "murattal-studio", "radio"),
+        ("T2", ["محافل", "خارجية"], "حفل خارجي", "hafalat"),
+        ("T3", ["فيديو"], "مرئي", "video"),
+        ("T4", ["شعبة"], "مصحف شعبة", "shubah"),
+        ("T5", [], "تلاوة بلا وسم", "unsorted"),
+    ]
+    for unique, tags, title, _ in cases:
+        await mahafil_service.import_recording(
+            session,
+            file_id=f"F-{unique}",
+            file_unique_id=unique,
+            title=title,
+            media_kind="audio",
+            section="unsorted",
+            hashtags=tags,
+        )
+    fixed = await mahafil_service.rederive_sections(session)
+    rows = {r.file_unique_id: r for r in await mahafil_service.list_recordings(session, 0, 20)}
+    for unique, _, _, expected in cases:
+        assert rows[unique].section == expected, (unique, rows[unique].section)
+    assert fixed == 4  # الخامس يبقى غير مصنّف
+
+
+async def test_section_counts_follow_the_source_order(session):
+    for unique, section in [("C1", "video"), ("C2", "radio"), ("C3", "radio"), ("C4", "unsorted")]:
+        await mahafil_service.import_recording(
+            session,
+            file_id=f"F-{unique}",
+            file_unique_id=unique,
+            title=f"تلاوة {unique}",
+            media_kind="audio",
+            section=section,
+        )
+    counts = dict(await mahafil_service.section_counts(session))
+    assert counts["radio"] == 2 and counts["video"] == 1 and counts["unsorted"] == 1
+    ordered = [key for key, _ in await mahafil_service.section_counts(session)]
+    assert ordered.index("radio") < ordered.index("video") < ordered.index("unsorted")

@@ -24,12 +24,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.content.reciter_availability import available_surahs, is_surah_available, surah_count
-from bot.content.seed_mahafil import MAHAFIL_IMPORT_HINT, MAHAFIL_RIWAYA_NOTE, mahafil_for
+from bot.content.seed_mahafil import mahafil_for
 from bot.content.seed_utmani import UTMANI_VIDEOS
 from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
 from bot.database.models import Favorite, Reciter
 from bot.keyboards.common import back_home, main_menu, nav_kb, paginate_kb
-from bot.security.permissions import is_owner
 from bot.services import (
     actions_service,
     audio_cache,
@@ -46,7 +45,6 @@ router = Router(name="quran")
 PAGE_SIZE = 8
 SURAH_PAGE_SIZE = 12
 UTMANI_PAGE_SIZE = 6
-MAHAFIL_PAGE_SIZE = 6
 
 
 async def _safe_edit_text(message: Message, text: str, reply_markup=None) -> None:
@@ -181,76 +179,6 @@ async def quran_minshawi(callback: CallbackQuery, session: AsyncSession) -> None
         extra_buttons=extra,
         note=note,
     )
-
-
-@router.callback_query(F.data.startswith("q:mahafil:"))
-async def quran_mahafil(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
-    """محافل الشيخ كما استوردها المالك: قائمة مرقّمة، والإرسال بالمرجع."""
-    parts = callback.data.split(":")
-    if len(parts) != 4:
-        await callback.answer()
-        return
-    _, _, slug, page_s = parts
-    section = mahafil_for(slug)
-    if section is None:
-        await callback.answer("لا يوجد قسم محافل لهذا القارئ.", show_alert=True)
-        return
-    try:
-        page = int(page_s)
-    except ValueError:
-        page = 0
-    total = await mahafil_service.count_recordings(session)
-    pages = max(1, math.ceil(total / MAHAFIL_PAGE_SIZE)) if total else 1
-    page = max(0, min(page, pages - 1))
-    rows = (
-        await mahafil_service.list_recordings(
-            session, page * MAHAFIL_PAGE_SIZE, MAHAFIL_PAGE_SIZE
-        )
-        if total
-        else []
-    )
-    await callback.answer()
-    await record_event(session, db_user.id, "section_open", f"mahafil:{slug}")
-
-    owner = is_owner(db_user.id)
-    kb = InlineKeyboardBuilder()
-    for row in rows:
-        label = row.title if len(row.title) <= 48 else row.title[:47] + "…"
-        prefix = "▶️" if row.file_id else "⏳"
-        kb.button(text=f"{prefix} {label}", callback_data=f"q:mahfil:play:{row.id}")
-    kb.adjust(1)
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"q:mahafil:{slug}:{page - 1}"))
-    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
-    if page + 1 < pages:
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"q:mahafil:{slug}:{page + 1}"))
-    kb.row(*nav)
-    if owner:
-        kb.row(InlineKeyboardButton(text="🗑 مسح كل المحافل", callback_data="q:mahfil:clear"))
-    kb.row(
-        InlineKeyboardButton(text="🔙 رجوع", callback_data=f"q:{slug}"),
-        InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"),
-    )
-
-    head = f"🕌 <b>{html.escape(section['title'])}</b>"
-    if not total:
-        body = "لا توجد محافل بعد."
-        if owner:
-            body += f"\n\n{MAHAFIL_IMPORT_HINT}"
-        text = f"{head}\n{body}"
-    else:
-        lines = [
-            head,
-            f"الصفحة {page + 1}/{pages} — عدد المحافل: <b>{total}</b>",
-            "",
-            f"• {MAHAFIL_RIWAYA_NOTE}",
-            f"• {section['note']}",
-        ]
-        if owner:
-            lines += ["", f"➕ {MAHAFIL_IMPORT_HINT}"]
-        text = "\n".join(lines)
-    await _safe_edit_text(callback.message, text, kb.as_markup())
 
 
 async def _reciter_family(
