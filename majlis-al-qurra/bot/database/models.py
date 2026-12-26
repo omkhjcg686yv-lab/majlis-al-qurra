@@ -541,6 +541,8 @@ class MahfilRecording(Base):
     file_id: Mapped[str] = mapped_column(String(255), default="")
     title: Mapped[str] = mapped_column(String(200))
     media_kind: Mapped[str] = mapped_column(String(16), default="audio")  # audio / voice / document / video
+    # القارئ صاحب التسجيل: نفس القسم يحمل أكثر من قارئ، والنسبة لكل عنصر
+    reciter: Mapped[str] = mapped_column(String(32), default="minshawi", index=True)
     # قسم المصدر كما استُنتج من الهاشتاقات أو من القسم الافتراضي الذي يضبطه المالك
     section: Mapped[str] = mapped_column(String(24), default="unsorted", index=True)
     surah_number: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)

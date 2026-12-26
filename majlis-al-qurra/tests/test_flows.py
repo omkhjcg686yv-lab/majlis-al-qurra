@@ -187,6 +187,81 @@ async def test_quran_minshawi_hub_lists_four_versions(dp, bot, session_factory):
     assert len(set(cbs)) == 4
 
 
+async def _add_husary(session_factory, count: int = 2) -> None:
+    from bot.services import mahafil_service
+
+    async with session_factory() as s:
+        for index in range(count):
+            await mahafil_service.import_recording(
+                s,
+                file_id=f"HU{index}",
+                file_unique_id=f"HU-{index}",
+                title=f"سورة البقرة — الحصري {index}",
+                media_kind="audio",
+                reciter="husary",
+                section="murattal",
+                surah_number=2,
+            )
+        # الفهرس يُبنى عند التشغيل؛ الاختبار يبنيه ليختبر البحث نفسه
+        await mahafil_service.reindex_surahs(s)
+        await s.commit()
+
+
+async def test_mahafil_reciters_screen_lists_both(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await _add_husary(session_factory)
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:mahafil:0", update_id=60))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits
+    labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    assert any("المنشاوي" in x for x in labels), labels
+    assert any("الحصري" in x for x in labels), labels
+    assert "q:mahafil:minshawi:0" in callbacks
+    assert "q:mahafil:husary:0" in callbacks
+    assert "q:mahfil:find:all" in callbacks
+
+
+async def test_husary_section_never_shows_minshawi_items(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)   # عناصر المنشاوي في قسم hafalat
+    await _add_husary(session_factory)    # عناصر الحصري في قسم murattal
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "q:mahafil:husary:0", update_id=61))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    labels = [b.text for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    # قسم hafalat يخص المنشاوي، فلا يظهر عند الحصري
+    assert not any("حفلات" in x for x in labels), labels
+    assert any("مرتل" in x for x in labels), labels
+
+
+async def test_surah_search_scoped_per_reciter(dp, bot, session_factory):
+    await _seed(session_factory)
+    await _add_grouped(session_factory)
+    await _add_husary(session_factory)
+    # عند الحصري: البقرة نسختان فقط
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:find:husary", update_id=62))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "الحصري" in sends[-1].text
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "البقرة", update_id=63))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends
+    assert "2 تسجيلًا" in sends[-1].text, sends[-1].text
+    # في كل القراء: أكثر من ذلك
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(7001, "q:mahfil:find:all", update_id=64))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _message_update(7001, "البقرة", update_id=65))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends
+    assert "في كل القراء" in sends[-1].text
+    assert "4 تسجيلًا" in sends[-1].text, sends[-1].text
+
+
 async def test_main_menu_has_a_mahafil_shortcut(dp, bot):
     await dp.feed_update(bot, _message_update(8001, "/start", update_id=31))
     sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
@@ -196,7 +271,7 @@ async def test_main_menu_has_a_mahafil_shortcut(dp, bot):
         for b in row
     ]
     mahafil = [data for text, data in pairs if "محافل" in text]
-    assert mahafil == ["q:mahafil:minshawi:0"]
+    assert mahafil == ["q:mahafil:0"]
     # بقية الأقسام كما هي
     assert any("القرآن الكريم" in text for text, _ in pairs)
 
@@ -992,7 +1067,7 @@ async def test_mahafil_surahs_inside_a_section(dp, bot, session_factory):
     callbacks = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
     assert any("سورة البقرة (2)" in x for x in labels), labels
     assert any("سورة يوسف (1)" in x for x in labels)
-    assert "q:mahfil:surah:hafalat:2:0" in callbacks
+    assert "q:mahfil:surah:minshawi:hafalat:2:0" in callbacks
 
 
 async def test_mahafil_items_inside_a_surah(dp, bot, session_factory):

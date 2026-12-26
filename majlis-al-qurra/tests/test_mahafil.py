@@ -28,6 +28,100 @@ def test_module_holds_no_external_source():
     assert "القراءات العشر" in MAHAFIL_RIWAYA_NOTE
 
 
+def test_reciter_slug_accepts_names_and_ids():
+    from bot.content.seed_mahafil import reciter_slug
+
+    assert reciter_slug("الشيخ محمد صديق المنشاوي") == "minshawi"
+    assert reciter_slug("الشيخ محمود خليل الحصري") == "husary"
+    assert reciter_slug("husary") == "husary"
+    assert reciter_slug("محمد صديق المنشاوي") == "minshawi"
+    assert reciter_slug("قارئ آخر") is None
+    assert reciter_slug(None) is None
+
+
+async def test_seed_with_two_reciters_keeps_them_apart(session):
+    items = [
+        {
+            "file_unique_id": "M1",
+            "file_id": "FM1",
+            "title": "سورة البقرة — المنشاوي",
+            "section": "radio",
+            "surah_number": 2,
+            "reciter": "الشيخ محمد صديق المنشاوي",
+        },
+        {
+            "file_unique_id": "H1",
+            "file_id": "FH1",
+            "title": "سورة البقرة — الحصري",
+            "section": "murattal",
+            "surah_number": 2,
+            "reciter": "الشيخ محمود خليل الحصري",
+        },
+    ]
+    merged = await mahafil_service.merge_seed(session, items)
+    assert merged["added"] == 2
+    assert await mahafil_service.count_recordings(session, reciter="minshawi") == 1
+    assert await mahafil_service.count_recordings(session, reciter="husary") == 1
+    assert await mahafil_service.count_recordings(session) == 2
+    # نفس السورة عند القارئين: كل قسم يعرض صاحبه فقط
+    minshawi = await mahafil_service.list_in(session, reciter="minshawi", section="radio")
+    husary = await mahafil_service.list_in(session, reciter="husary", section="murattal")
+    assert [row.file_unique_id for row in minshawi] == ["M1"]
+    assert [row.file_unique_id for row in husary] == ["H1"]
+    # لا يتسرّب الحصري إلى قسم المنشاوي
+    assert await mahafil_service.count_in(session, reciter="minshawi", section="murattal") == 0
+    assert await mahafil_service.count_in(session, reciter="husary", section="radio") == 0
+    assert await mahafil_service.section_counts(session, reciter="husary") == [("murattal", 1)]
+    assert await mahafil_service.reciter_counts(session) == [("minshawi", 1), ("husary", 1)]
+
+
+async def test_surah_index_and_search_are_per_reciter(session):
+    items = [
+        {"file_unique_id": "M1", "file_id": "FM1", "title": "سورة البقرة", "section": "radio",
+         "reciter": "الشيخ محمد صديق المنشاوي"},
+        {"file_unique_id": "H1", "file_id": "FH1", "title": "سورة البقرة", "section": "murattal",
+         "reciter": "الشيخ محمود خليل الحصري"},
+        {"file_unique_id": "H2", "file_id": "FH2", "title": "سورة البقرة", "section": "murattal",
+         "reciter": "الشيخ محمود خليل الحصري"},
+    ]
+    await mahafil_service.merge_seed(session, items)
+    stats = await mahafil_service.reindex_surahs(session)
+    assert stats["indexed"] == 3
+    assert await mahafil_service.count_for_surah(session, 2) == 3
+    assert await mahafil_service.count_for_surah(session, 2, reciter="husary") == 2
+    assert await mahafil_service.count_for_surah(session, 2, reciter="minshawi") == 1
+    husary_rows = await mahafil_service.recordings_for_surah(session, 2, 0, 10, reciter="husary")
+    assert {row.file_unique_id for row in husary_rows} == {"H1", "H2"}
+
+
+async def test_old_single_reciter_seed_still_loads(tmp_path):
+    import json
+
+    path = tmp_path / "old.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "reciter": "الشيخ محمد صديق المنشاوي",
+                "items": [
+                    {"file_unique_id": "OLD1", "file_id": "FOLD", "title": "سورة يس", "section": "radio"}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    items = mahafil_service.load_seed(path)
+    assert len(items) == 1
+    assert items[0]["reciter"] == "minshawi"
+
+
+async def test_default_reciter_round_trips(session):
+    assert await mahafil_service.get_default_reciter(session) == "minshawi"
+    await mahafil_service.set_default_reciter(session, "husary")
+    assert await mahafil_service.get_default_reciter(session) == "husary"
+
+
 def test_short_mahafil_request_is_a_list_request():
     from bot.handlers.mahafil import is_mahafil_list_request
 
@@ -162,7 +256,7 @@ async def test_export_payload_carries_every_field(session):
         file_size=6355036,
     )
     payload = await mahafil_service.export_payload(session)
-    assert payload["version"] == 1
+    assert payload["version"] == 2
     item = payload["items"][0]
     for field in (
         "file_id",

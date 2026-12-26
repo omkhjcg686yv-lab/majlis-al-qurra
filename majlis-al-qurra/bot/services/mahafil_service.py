@@ -15,11 +15,17 @@ from pathlib import Path
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot.content.seed_mahafil import (
+    DEFAULT_RECITER,
+    MAHAFIL_RECITERS,
+    reciter_slug,
+)
 from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
 from bot.database.models import AppSetting, MahfilRecording, MahfilRecordingSurah
 
 RECITER_TITLE = "الشيخ محمد صديق المنشاوي"
 DEFAULT_SECTION_KEY = "mahafil_default_section"
+DEFAULT_RECITER_KEY = "mahafil_default_reciter"
 
 # أقسام بوت المصدر كما تظهر في قائمته
 SECTIONS: dict[str, str] = {
@@ -180,8 +186,44 @@ async def set_default_section(session: AsyncSession, section: str) -> None:
     await session.flush()
 
 
-async def count_recordings(session: AsyncSession) -> int:
-    return (await session.execute(select(func.count(MahfilRecording.id)))).scalar_one()
+async def get_default_reciter(session: AsyncSession) -> str:
+    """القارئ الذي تُنسب إليه الاستيرادات الجديدة."""
+    setting = await session.get(AppSetting, DEFAULT_RECITER_KEY)
+    slug = reciter_slug(setting.value if setting else None)
+    return slug or DEFAULT_RECITER
+
+
+async def set_default_reciter(session: AsyncSession, reciter: str) -> None:
+    setting = await session.get(AppSetting, DEFAULT_RECITER_KEY)
+    if setting is None:
+        session.add(AppSetting(key=DEFAULT_RECITER_KEY, value=reciter))
+    else:
+        setting.value = reciter
+    await session.flush()
+
+
+async def count_recordings(session: AsyncSession, reciter: str | None = None) -> int:
+    query = select(func.count(MahfilRecording.id))
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
+    return (await session.execute(query)).scalar_one()
+
+
+async def reciter_counts(session: AsyncSession) -> list[tuple[str, int]]:
+    """عدد التسجيلات لكل قارئ، بترتيب تسجيل القراء المعروفين."""
+    rows = (
+        await session.execute(
+            select(MahfilRecording.reciter, func.count(MahfilRecording.id)).group_by(
+                MahfilRecording.reciter
+            )
+        )
+    ).all()
+    counts = {slug: int(total) for slug, total in rows}
+    ordered = [(slug, counts[slug]) for slug in MAHAFIL_RECITERS if counts.get(slug)]
+    for slug, total in counts.items():
+        if slug not in MAHAFIL_RECITERS and total:
+            ordered.append((slug, total))
+    return ordered
 
 
 async def list_recordings(session: AsyncSession, offset: int, limit: int) -> list[MahfilRecording]:
@@ -213,6 +255,7 @@ async def import_recording(
     file_unique_id: str,
     title: str,
     media_kind: str,
+    reciter: str = DEFAULT_RECITER,
     section: str = "unsorted",
     surah_number: int | None = None,
     ayah_from: int | None = None,
@@ -235,6 +278,7 @@ async def import_recording(
                 file_id=file_id,
                 title=title,
                 media_kind=media_kind,
+                reciter=reciter,
                 section=section,
                 surah_number=surah_number,
                 ayah_from=ayah_from,
@@ -289,16 +333,16 @@ SEED_PATH = Path(__file__).resolve().parent.parent / "content" / "mahafil_seed.j
 
 
 def seed_payload(rows: list[MahfilRecording]) -> dict:
-    """الشكل الذي يُصدَّر ويُحفظ كبذرة."""
+    """الشكل الذي يُصدَّر ويُحفظ كبذرة: القارئ مع كل عنصر لا مرة واحدة."""
     return {
-        "version": 1,
-        "reciter": RECITER_TITLE,
+        "version": 2,
         "items": [
             {
                 "file_id": row.file_id,
                 "file_unique_id": row.file_unique_id,
                 "title": row.title,
                 "media_kind": row.media_kind,
+                "reciter": row.reciter,
                 "section": row.section,
                 "surah_number": row.surah_number,
                 "ayah_from": row.ayah_from,
@@ -328,8 +372,21 @@ def load_seed(path: Path | None = None) -> list[dict]:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    items = data.get("items") if isinstance(data, dict) else None
-    return items if isinstance(items, list) else []
+    if not isinstance(data, dict):
+        return []
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    # توافق خلفي: بذرة قديمة تحمل القارئ مرة واحدة في أعلى الملف
+    fallback = reciter_slug(data.get("reciter")) or DEFAULT_RECITER
+    clean: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        entry["reciter"] = reciter_slug(item.get("reciter")) or fallback
+        clean.append(entry)
+    return clean
 
 
 async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> dict:
@@ -345,10 +402,12 @@ async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> 
                 select(MahfilRecording).where(MahfilRecording.file_unique_id == unique)
             )
         ).scalar_one_or_none()
+        reciter = reciter_slug(item.get("reciter")) or DEFAULT_RECITER
         if row is None:
             session.add(
                 MahfilRecording(
                     file_unique_id=unique,
+                    reciter=reciter,
                     file_id=(item.get("file_id") or "").strip(),
                     title=(item.get("title") or "").strip() or RECITER_TITLE,
                     media_kind=(item.get("media_kind") or "audio"),
@@ -367,6 +426,9 @@ async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> 
             if not row.file_id and item.get("file_id"):
                 row.file_id = item["file_id"]
                 row.needs_reimport = False
+            # البذرة هي المرجع في نسبة التسجيل إلى قارئه
+            if row.reciter != reciter:
+                row.reciter = reciter
             known += 1
     await session.flush()
     return {"added": added, "known": known}
@@ -407,15 +469,16 @@ def surah_label(number: int | None) -> str:
     return f"سورة {surah.name}" if surah else f"سورة {number}"
 
 
-async def section_counts(session: AsyncSession) -> list[tuple[str, int]]:
+async def section_counts(
+    session: AsyncSession, reciter: str | None = None
+) -> list[tuple[str, int]]:
     """عدد العناصر في كل قسم، بترتيب أقسام المصدر ثم ما لا قسم له."""
-    rows = (
-        await session.execute(
-            select(MahfilRecording.section, func.count(MahfilRecording.id)).group_by(
-                MahfilRecording.section
-            )
-        )
-    ).all()
+    query = select(MahfilRecording.section, func.count(MahfilRecording.id)).group_by(
+        MahfilRecording.section
+    )
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
+    rows = (await session.execute(query)).all()
     counts = {section: int(total) for section, total in rows}
     ordered = [(key, counts[key]) for key in SECTIONS if counts.get(key)]
     for key, total in counts.items():
@@ -424,20 +487,25 @@ async def section_counts(session: AsyncSession) -> list[tuple[str, int]]:
     return ordered
 
 
-async def surah_counts(session: AsyncSession, section: str) -> list[tuple[int | None, int]]:
-    rows = (
-        await session.execute(
-            select(MahfilRecording.surah_number, func.count(MahfilRecording.id))
-            .where(MahfilRecording.section == section)
-            .group_by(MahfilRecording.surah_number)
-            .order_by(MahfilRecording.surah_number.is_(None), MahfilRecording.surah_number)
-        )
-    ).all()
+async def surah_counts(
+    session: AsyncSession, section: str, reciter: str | None = None
+) -> list[tuple[int | None, int]]:
+    query = (
+        select(MahfilRecording.surah_number, func.count(MahfilRecording.id))
+        .where(MahfilRecording.section == section)
+        .group_by(MahfilRecording.surah_number)
+        .order_by(MahfilRecording.surah_number.is_(None), MahfilRecording.surah_number)
+    )
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
+    rows = (await session.execute(query)).all()
     return [(surah, int(total)) for surah, total in rows]
 
 
-def _scope(section: str | None, surah: int | None):
+def _scope(reciter: str | None, section: str | None, surah: int | None):
     conditions = []
+    if reciter is not None:
+        conditions.append(MahfilRecording.reciter == reciter)
     if section is not None:
         conditions.append(MahfilRecording.section == section)
     if surah is not None:
@@ -446,10 +514,14 @@ def _scope(section: str | None, surah: int | None):
 
 
 async def count_in(
-    session: AsyncSession, *, section: str | None = None, surah: int | None = None
+    session: AsyncSession,
+    *,
+    reciter: str | None = None,
+    section: str | None = None,
+    surah: int | None = None,
 ) -> int:
     query = select(func.count(MahfilRecording.id))
-    for condition in _scope(section, surah):
+    for condition in _scope(reciter, section, surah):
         query = query.where(condition)
     return (await session.execute(query)).scalar_one()
 
@@ -457,13 +529,14 @@ async def count_in(
 async def list_in(
     session: AsyncSession,
     *,
+    reciter: str | None = None,
     section: str | None = None,
     surah: int | None = None,
     offset: int = 0,
     limit: int = 6,
 ) -> list[MahfilRecording]:
     query = select(MahfilRecording)
-    for condition in _scope(section, surah):
+    for condition in _scope(reciter, section, surah):
         query = query.where(condition)
     query = (
         query.order_by(
@@ -489,9 +562,16 @@ async def set_section_for_item(session: AsyncSession, recording_id: int, section
 
 
 async def set_section_for_surah(
-    session: AsyncSession, *, section: str, surah: int | None, new_section: str
+    session: AsyncSession,
+    *,
+    reciter: str | None = None,
+    section: str,
+    surah: int | None,
+    new_section: str,
 ) -> int:
     query = select(MahfilRecording).where(MahfilRecording.section == section)
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
     if surah is None:
         query = query.where(MahfilRecording.surah_number.is_(None))
     else:
@@ -503,19 +583,16 @@ async def set_section_for_surah(
     return len(rows)
 
 
-async def rederive_sections(session: AsyncSession) -> int:
+async def rederive_sections(session: AsyncSession, reciter: str | None = None) -> int:
     """يعيد تصنيف ما لم يُصنَّف من هاشتاقات المصدر وعنوانه.
 
     ما رُفع قبل وجود عمود القسم يبقى بلا قسم؛ الهاشتاق هو ما يضعه في مكانه
     الصحيح بأثر رجعي، وما لا يتضح يبقى «غير مصنّف» بدل تخمين خاطئ.
     """
-    rows = list(
-        (
-            await session.execute(
-                select(MahfilRecording).where(MahfilRecording.section == "unsorted")
-            )
-        ).scalars().all()
-    )
+    query = select(MahfilRecording).where(MahfilRecording.section == "unsorted")
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
+    rows = list((await session.execute(query)).scalars().all())
     fixed = 0
     for row in rows:
         text = " ".join([row.hashtags or "", row.title or ""]).strip()
@@ -603,13 +680,22 @@ def ayah_range_for(title: str, surah_number: int | None) -> tuple[int | None, in
     return first, last
 
 
-async def reindex_surahs(session: AsyncSession) -> dict:
+async def reindex_surahs(session: AsyncSession, reciter: str | None = None) -> dict:
     """يعيد بناء فهرس السور ونطاقات الآيات من العناوين المحفوظة.
 
     لا يمسّ ملف البذرة: القراءة من العناوين المخزّنة عند التشغيل أو بطلب المالك.
     """
-    rows = list((await session.execute(select(MahfilRecording))).scalars().all())
-    await session.execute(delete(MahfilRecordingSurah))
+    row_query = select(MahfilRecording)
+    if reciter is not None:
+        row_query = row_query.where(MahfilRecording.reciter == reciter)
+    rows = list((await session.execute(row_query)).scalars().all())
+    if reciter is None:
+        await session.execute(delete(MahfilRecordingSurah))
+    else:
+        ids = select(MahfilRecording.id).where(MahfilRecording.reciter == reciter)
+        await session.execute(
+            delete(MahfilRecordingSurah).where(MahfilRecordingSurah.recording_id.in_(ids))
+        )
     indexed = ranges_dropped = primary_changed = 0
     for row in rows:
         named = surahs_in_title(row.title)
@@ -636,24 +722,35 @@ async def reindex_surahs(session: AsyncSession) -> dict:
 
 
 async def recordings_for_surah(
-    session: AsyncSession, surah: int, offset: int, limit: int
+    session: AsyncSession, surah: int, offset: int, limit: int, reciter: str | None = None
 ) -> list[MahfilRecording]:
-    rows = await session.execute(
+    query = (
         select(MahfilRecording)
         .join(MahfilRecordingSurah, MahfilRecordingSurah.recording_id == MahfilRecording.id)
         .where(MahfilRecordingSurah.surah_number == surah)
-        .order_by(MahfilRecording.surah_number, MahfilRecording.ayah_from, MahfilRecording.id)
+        .order_by(
+            MahfilRecording.reciter,
+            MahfilRecording.surah_number,
+            MahfilRecording.ayah_from,
+            MahfilRecording.id,
+        )
         .offset(offset)
         .limit(limit)
     )
+    if reciter is not None:
+        query = query.where(MahfilRecording.reciter == reciter)
+    rows = await session.execute(query)
     return list(rows.scalars().all())
 
 
-async def count_for_surah(session: AsyncSession, surah: int) -> int:
-    return (
-        await session.execute(
-            select(func.count(MahfilRecordingSurah.recording_id)).where(
-                MahfilRecordingSurah.surah_number == surah
-            )
-        )
-    ).scalar_one()
+async def count_for_surah(
+    session: AsyncSession, surah: int, reciter: str | None = None
+) -> int:
+    query = select(func.count(MahfilRecordingSurah.recording_id)).where(
+        MahfilRecordingSurah.surah_number == surah
+    )
+    if reciter is not None:
+        query = query.join(
+            MahfilRecording, MahfilRecording.id == MahfilRecordingSurah.recording_id
+        ).where(MahfilRecording.reciter == reciter)
+    return (await session.execute(query)).scalar_one()

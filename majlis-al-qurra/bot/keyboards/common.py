@@ -27,7 +27,7 @@ SECTIONS: list[tuple[str, str, str]] = [
 SECTION_TITLES: dict[str, str] = {key: title for key, title, _ in SECTIONS}
 
 # وجهة اختصار المحافل: قائمة أقسام المنشاوي
-MAHAFIL_SHORTCUT = "q:mahafil:minshawi:0"
+MAHAFIL_SHORTCUT = "q:mahafil:0"
 
 
 def main_menu(user_id: int) -> InlineKeyboardMarkup:
