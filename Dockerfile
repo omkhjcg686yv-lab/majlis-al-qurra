@@ -10,8 +10,9 @@ WORKDIR /app
 
 # ffmpeg/ffprobe: ضغط التلاوات الطويلة التي تتجاوز حد تيليجرام (50 ميجابايت).
 # بدونهما كان كل إرسال لسورة طويلة يفشل بخطأ عام عند المستخدم.
+# openssh-client: نفق احتياطي عبر localhost.run حين يتعذّر cloudflared
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg openssh-client ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && ffmpeg -version | head -n 1 \
     && ffprobe -version | head -n 1

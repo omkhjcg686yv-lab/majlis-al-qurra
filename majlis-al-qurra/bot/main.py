@@ -23,7 +23,7 @@ from bot.scheduler.inspirations import inspiration_loop
 from bot.scheduler.notifications import notification_loop
 from bot.services.hadith_bootstrap import ensure_hadith_library
 from bot.services.seed_service import seed_all
-from bot.web import exam_results
+from bot.web import exam_results, tunnel
 
 logger = logging.getLogger(__name__)
 
@@ -52,24 +52,71 @@ def create_dispatcher() -> Dispatcher:
     return dp
 
 
+_tunnel_watch_task: asyncio.Task | None = None
+
+
+async def _public_base_url(port: int) -> str | None:
+    """دومين المستضيف إن وُجد، وإلا نفق مؤقت من داخل الخدمة."""
+    domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    if domain:
+        return f"https://{domain}"
+    return await tunnel.start_public_tunnel(port)
+
+
 async def start_exam_endpoint(bot: Bot, settings, port: int) -> None:
     """خدمة HTTP صغيرة لاستقبال نتائج الامتحان، بجانب الاستقبال العادي."""
+    store = exam_results.ResultStore()
+    token = exam_results.get_token()
     try:
-        await exam_results.serve(bot, settings.owner_id, port)
+        await exam_results.serve(bot, settings.owner_id, port, store=store, token=token)
     except Exception:  # noqa: BLE001 - فشل الخدمة لا يجوز أن يوقف البوت
         logger.exception("exam endpoint failed to start; polling continues")
         return
-    domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
-    if domain and settings.owner_id > 0:
-        try:
-            await bot.send_message(
-                settings.owner_id,
-                "🔗 <b>رابط استقبال نتائج الامتحان</b>\n"
-                f"<code>https://{domain}/api/exam-result</code>\n\n"
-                "هذا الرابط تُرسل إليه صفحة الامتحان نتيجة كل طالب.",
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("could not report the exam endpoint url")
+    base = await _public_base_url(port)
+    if not base:
+        logger.error("exam endpoint has no public url; results are stored on disk only")
+        return
+    logger.info("exam endpoint public base: %s", base)
+    await _announce_endpoint(bot, settings, base, token)
+    global _tunnel_watch_task
+    if _tunnel_watch_task is None or _tunnel_watch_task.done():
+        _tunnel_watch_task = asyncio.create_task(
+            _watch_tunnel(bot, settings, port), name="exam_tunnel_watch"
+        )
+
+
+async def _announce_endpoint(bot: Bot, settings, base: str, token: str) -> None:
+    """رسالة واحدة للمالك بالرابط، وبالسرّ فقط حين يكون مولَّدًا في الخدمة."""
+    if settings.owner_id <= 0:
+        return
+    text = (
+        "🔗 <b>رابط استقبال نتائج الامتحان</b>\n"
+        f"<code>{base}/api/exam-result</code>\n\n"
+        "هذا الرابط تُرسل إليه صفحة الامتحان نتيجة كل طالب. "
+        "الرابط مؤقت ويتغيّر عند كل إعادة تشغيل، فاستخدم أحدث رسالة فقط."
+    )
+    if not (os.getenv("EXAM_RESULTS_TOKEN") or "").strip():
+        text += (
+            "\n\n🔒 <b>قراءة النتائج</b> (لا تشارك هذه الرسالة)\n"
+            f"<code>{base}/api/exam-results?since=0</code>\n"
+            f"<code>{token}</code>"
+        )
+    try:
+        await bot.send_message(settings.owner_id, text)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not report the exam endpoint url")
+
+
+async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
+    """النفق المؤقت قد يسقط: نعيد تشغيله ونبلّغ بالرابط الجديد."""
+    while True:
+        await asyncio.sleep(45)
+        if tunnel.is_alive():
+            continue
+        logger.warning("public tunnel stopped; starting a new one")
+        base = await tunnel.start_public_tunnel(port)
+        if base:
+            await _announce_endpoint(bot, settings, base, exam_results.get_token())
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:

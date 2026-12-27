@@ -1,20 +1,24 @@
-"""استقبال نتائج الامتحان من صفحة تُفتح على جهاز الطالب.
+"""استقبال نتائج الامتحان من صفحة تُفتح على جهاز الطالب، وقراءتها بمؤشر.
 
 الصفحة ملف محلي، فالمصدر مجهول ولا كوكيز ولا اعتماد: نسمح بأي أصل، ونحدّ
-الطلبات لكل هاتف ولكل عنوان، ونتحقق من الحقول قبل أي إرسال. النتيجة تصل
-للمالك كرسالة تيليجرام، فتبقى بعد أي إعادة نشر ولو فُرّغت القاعدة.
+الطلبات لكل هاتف ولكل عنوان، ونتحقق من الحقول قبل أي حفظ.
+
+النتيجة تُحفظ على القرص وتُقرأ لاحقًا من /api/exam-results بسرّ في الترويسة،
+فلا يعتمد قبول التسليم على أي إرسال تيليجرام: نجاح الحفظ هو النجاح.
 """
 from __future__ import annotations
 
-import html
 import logging
 import re
+import secrets
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import web
+
+from bot.web.store import ResultStore, get_token
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +30,9 @@ NAME_MAX = 60
 # (عدد الطلبات، النافذة بالثواني)
 PHONE_LIMIT = (3, 600)
 IP_LIMIT = (30, 3600)
+
+DEFAULT_LIMIT = 200
+MAX_LIMIT = 500
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -86,26 +93,45 @@ def validate(payload) -> tuple[dict | None, str]:
     return {"name": name, "phone": phone, "exam": exam, "score": score, "total": total}, ""
 
 
-def result_message(data: dict, tz_name: str = "Africa/Cairo") -> str:
+def _stamp(tz_name: str = "Africa/Cairo") -> str:
     try:
         tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError):
         tz = ZoneInfo("Africa/Cairo")
-    stamp = datetime.now(tz).strftime("%Y-%m-%d %H:%M")
-    return (
-        "📝 <b>نتيجة امتحان جديدة</b>\n\n"
-        f"الاسم: <b>{html.escape(data['name'])}</b>\n"
-        f"الهاتف: <code>{html.escape(data['phone'])}</code>\n"
-        f"الدرجة: <b>{data['score']} / {data['total']}</b>\n"
-        f"الامتحان: <code>{html.escape(data['exam'])}</code>\n"
-        f"الوقت: {stamp}"
-    )
+    return datetime.now(tz).isoformat(timespec="seconds")
 
 
-def build_app(bot, owner_id: int, tz_name: str = "Africa/Cairo") -> web.Application:
+def _parse_cursor(raw: str) -> tuple[int, str]:
+    """المؤشر: رقم صحيح (معرّف) أو وقت ISO. يعيد (معرّف، وقت) وأحدهما فقط فعّال."""
+    raw = (raw or "").strip()
+    if not raw:
+        return 0, ""
+    if raw.isdigit():
+        return int(raw), ""
+    return 0, raw
+
+
+def _bearer_ok(request: web.Request, token: str) -> bool:
+    header = request.headers.get("Authorization", "")
+    prefix = "bearer "
+    if not header.lower().startswith(prefix):
+        return False
+    supplied = header[len(prefix):].strip()
+    return secrets.compare_digest(supplied, token)
+
+
+def build_app(
+    bot,
+    owner_id: int,
+    tz_name: str = "Africa/Cairo",
+    store: ResultStore | None = None,
+    token: str | None = None,
+) -> web.Application:
     app = web.Application(client_max_size=MAX_BODY)
     phone_limiter = RateLimiter(*PHONE_LIMIT)
     ip_limiter = RateLimiter(*IP_LIMIT)
+    results = store if store is not None else ResultStore()
+    read_token = token or get_token()
 
     @web.middleware
     async def cors(request: web.Request, handler):
@@ -138,21 +164,54 @@ def build_app(bot, owner_id: int, tz_name: str = "Africa/Cairo") -> web.Applicat
         if not phone_limiter.allow(data["phone"]) or not ip_limiter.allow(peer):
             return web.json_response({"ok": False, "error": "busy"}, status=429)
         try:
-            await bot.send_message(owner_id, result_message(data, tz_name))
+            await results.add(data, _stamp(tz_name))
         except Exception:  # noqa: BLE001
-            logger.exception("exam result delivery failed")
+            logger.exception("exam result could not be stored")
             return web.json_response({"ok": False, "error": "unavailable"}, status=503)
         return web.json_response({"ok": True})
+
+    async def read_results(request: web.Request) -> web.Response:
+        if not _bearer_ok(request, read_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        cursor_id, cursor_time = _parse_cursor(request.query.get("since", ""))
+        try:
+            limit = int(request.query.get("limit", DEFAULT_LIMIT))
+        except (TypeError, ValueError):
+            limit = DEFAULT_LIMIT
+        limit = max(1, min(limit, MAX_LIMIT))
+        rows = (
+            results.rows_after_time(cursor_time, limit)
+            if cursor_time
+            else results.rows_since(cursor_id, limit)
+        )
+        next_cursor = rows[-1]["id"] if rows else cursor_id
+        return web.json_response(
+            {
+                "ok": True,
+                "rows": rows,
+                "count": len(rows),
+                "next_cursor": next_cursor,
+                "has_more": len(rows) >= limit,
+            }
+        )
 
     app.router.add_get("/health", health)
     app.router.add_route("OPTIONS", "/api/exam-result", submit)
     app.router.add_post("/api/exam-result", submit)
+    app.router.add_get("/api/exam-results", read_results)
     return app
 
 
-async def serve(bot, owner_id: int, port: int, tz_name: str = "Africa/Cairo") -> None:
+async def serve(
+    bot,
+    owner_id: int,
+    port: int,
+    tz_name: str = "Africa/Cairo",
+    store: ResultStore | None = None,
+    token: str | None = None,
+) -> None:
     """يشغّل الخدمة بجانب البوت؛ فشلها لا يوقف الاستقبال في تيليجرام."""
-    app = build_app(bot, owner_id, tz_name)
+    app = build_app(bot, owner_id, tz_name, store=store, token=token)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)

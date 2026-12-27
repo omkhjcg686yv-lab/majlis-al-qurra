@@ -1,0 +1,139 @@
+"""مخزن نتائج الامتحان: ملف JSONL دائم على القرص، ونسخة في الذاكرة للقراءة السريعة.
+
+الكتابة تُثبَّت على القرص (fsync) قبل الرد، فلا تضيع نتيجة إن أُعيد تشغيل الخدمة،
+والقراءة لا تغيّر شيئًا: نفس المؤشر يعطي نفس الصفوف دائمًا.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+MAX_ROWS_IN_MEMORY = 50_000
+
+
+def _writable(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".write-probe"
+        probe.write_text("x", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def data_dir() -> Path:
+    """أول مجلد قابل للكتابة: /data ثم data ثم /tmp."""
+    candidates = []
+    env = (os.getenv("EXAM_DATA_DIR") or "").strip()
+    if env:
+        candidates.append(Path(env))
+    candidates += [Path("/data"), Path("data"), Path("/tmp/majlis-exam")]
+    for directory in candidates:
+        if _writable(directory):
+            return directory
+    return Path("/tmp")
+
+
+def get_token() -> str:
+    """سر القراءة: من البيئة إن وُجد، وإلا يُولَّد مرة واحدة ويُحفظ بصلاحية 0600."""
+    env = (os.getenv("EXAM_RESULTS_TOKEN") or "").strip()
+    if env:
+        return env
+    path = data_dir() / "exam_token.txt"
+    try:
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(24)
+    try:
+        path.write_text(token, encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError:
+        logger.warning("could not persist the exam results token; it will change on restart")
+    return token
+
+
+class ResultStore:
+    """صفوف النتائج بترتيب الوصول، بمعرّف متزايد لا يتكرر."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or (data_dir() / "exam_results.jsonl")
+        self._lock = asyncio.Lock()
+        self._rows: list[dict] = []
+        self._next_id = 1
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            with self.path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or "id" not in row:
+                        continue
+                    self._rows.append(row)
+                    try:
+                        self._next_id = max(self._next_id, int(row["id"]) + 1)
+                    except (TypeError, ValueError):
+                        continue
+        except FileNotFoundError:
+            return
+        except OSError:
+            logger.exception("could not read stored exam results")
+            return
+        if len(self._rows) > MAX_ROWS_IN_MEMORY:
+            self._rows = self._rows[-MAX_ROWS_IN_MEMORY:]
+
+    async def add(self, data: dict, submitted_at: str) -> dict:
+        async with self._lock:
+            row = {"id": self._next_id, **data, "submitted_at": submitted_at}
+            self._next_id += 1
+            self._rows.append(row)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError:
+                # الصف محفوظ في الذاكرة، والقراءة تبقى ممكنة في هذه الجلسة
+                logger.exception("could not persist an exam result row")
+            return row
+
+    def rows_since(self, cursor_id: int, limit: int) -> list[dict]:
+        out: list[dict] = []
+        for row in self._rows:
+            try:
+                if int(row["id"]) <= cursor_id:
+                    continue
+            except (TypeError, ValueError, KeyError):
+                continue
+            out.append(row)
+            if len(out) >= limit:
+                break
+        return out
+
+    def rows_after_time(self, iso_time: str, limit: int) -> list[dict]:
+        out = [row for row in self._rows if str(row.get("submitted_at", "")) > iso_time]
+        return out[:limit]
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    @property
+    def last_id(self) -> int:
+        return self._rows[-1]["id"] if self._rows else 0
