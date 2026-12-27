@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -40,14 +41,22 @@ def data_dir() -> Path:
     return Path("/tmp")
 
 
-# سرّ قراءة النتائج حين لا يضبطه المستضيف في البيئة. لا يُسجَّل ولا يُعلَن.
-DEFAULT_READ_TOKEN = "k7Qm2vX9pR4tL8wZ3nB6cF1jH5dS0gY"
+_TOKEN: str | None = None
 
 
 def get_token() -> str:
-    """سر القراءة: EXAM_RESULTS_TOKEN من البيئة إن وُجد، وإلا الثابت أعلاه."""
+    """سر قراءة النتائج: من البيئة إن وُجد، وإلا سرّ عشوائي في الذاكرة لكل إقلاع.
+
+    لا يُكتب على القرص ولا في السجل ولا يُعلَن على المرحّل؛ يصل للمالك في رسالة
+    واحدة عند الإقلاع، ويتغيّر مع كل إعادة تشغيل.
+    """
+    global _TOKEN
     env = (os.getenv("EXAM_RESULTS_TOKEN") or "").strip()
-    return env or DEFAULT_READ_TOKEN
+    if env:
+        return env
+    if _TOKEN is None:
+        _TOKEN = secrets.token_urlsafe(32)
+    return _TOKEN
 
 
 class ResultStore:

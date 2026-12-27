@@ -78,7 +78,7 @@ async def start_exam_endpoint(bot: Bot, settings, port: int) -> None:
         return
     logger.info("exam endpoint public base: %s", base)
     await relay.announce(base, tunnel.via() or "host")
-    await _announce_endpoint(bot, settings, base)
+    await _announce_endpoint(bot, settings, base, token)
     global _tunnel_watch_task
     if _tunnel_watch_task is None or _tunnel_watch_task.done():
         _tunnel_watch_task = asyncio.create_task(
@@ -86,8 +86,8 @@ async def start_exam_endpoint(bot: Bot, settings, port: int) -> None:
         )
 
 
-async def _announce_endpoint(bot: Bot, settings, base: str) -> None:
-    """رسالة واحدة للمالك بالرابط عند كل إقلاع أو نفق جديد."""
+async def _announce_endpoint(bot: Bot, settings, base: str, token: str = "") -> None:
+    """رسالة واحدة للمالك بالرابط عند كل إقلاع أو نفق جديد، وبسرّ القراءة."""
     if settings.owner_id <= 0:
         return
     text = (
@@ -96,6 +96,12 @@ async def _announce_endpoint(bot: Bot, settings, base: str) -> None:
         "هذا الرابط تُرسل إليه صفحة الامتحان نتيجة كل طالب. "
         "الرابط مؤقت ويتغيّر عند كل إعادة تشغيل، فاستخدم أحدث رسالة فقط."
     )
+    if token:
+        text += (
+            "\n\n🔒 <b>لقراءة النتائج</b> — لا تشارك هذه الرسالة مع أحد:\n"
+            f"<code>{base}/api/exam-results?since=0</code>\n"
+            f"<code>{token}</code>"
+        )
     try:
         await bot.send_message(settings.owner_id, text)
     except Exception:  # noqa: BLE001
@@ -112,7 +118,7 @@ async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
         base = await tunnel.start_public_tunnel(port)
         if base:
             await relay.announce(base, tunnel.via() or "host")
-            await _announce_endpoint(bot, settings, base)
+            await _announce_endpoint(bot, settings, base, exam_results.get_token())
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:

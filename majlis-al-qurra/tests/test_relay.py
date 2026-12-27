@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from bot.web import relay
-from bot.web.store import DEFAULT_READ_TOKEN, get_token
+from bot.web.store import get_token
 
 
 class FakeResponse:
@@ -74,9 +74,20 @@ async def _no_sleep(*_a, **_k):
     return None
 
 
-def test_default_read_token_is_used_when_env_is_unset(monkeypatch):
+def test_token_is_random_per_process_and_never_hardcoded(monkeypatch):
     monkeypatch.delenv("EXAM_RESULTS_TOKEN", raising=False)
-    assert get_token() == DEFAULT_READ_TOKEN == "k7Qm2vX9pR4tL8wZ3nB6cF1jH5dS0gY"
+    import bot.web.store as store
+    store._TOKEN = None
+    first = get_token()
+    assert len(first) >= 32
+    assert first == get_token()          # ثابت داخل التشغيل الواحد
+    store._TOKEN = None
+    second = get_token()
+    assert second != first               # سرّ جديد لكل إقلاع
+    source = open("bot/web/store.py", encoding="utf-8").read()
+    assert "DEFAULT_READ_TOKEN" not in source
+    # لا ثابت طويل يشبه السرّ في الملف
+    assert not any(len(part) > 24 and part.isalnum() for part in source.replace('"', " ").split())
 
 
 def test_env_overrides_the_default_token(monkeypatch):
