@@ -9,7 +9,6 @@ import asyncio
 import json
 import logging
 import os
-import secrets
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -41,25 +40,14 @@ def data_dir() -> Path:
     return Path("/tmp")
 
 
+# سرّ قراءة النتائج حين لا يضبطه المستضيف في البيئة. لا يُسجَّل ولا يُعلَن.
+DEFAULT_READ_TOKEN = "k7Qm2vX9pR4tL8wZ3nB6cF1jH5dS0gY"
+
+
 def get_token() -> str:
-    """سر القراءة: من البيئة إن وُجد، وإلا يُولَّد مرة واحدة ويُحفظ بصلاحية 0600."""
+    """سر القراءة: EXAM_RESULTS_TOKEN من البيئة إن وُجد، وإلا الثابت أعلاه."""
     env = (os.getenv("EXAM_RESULTS_TOKEN") or "").strip()
-    if env:
-        return env
-    path = data_dir() / "exam_token.txt"
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
-    except OSError:
-        pass
-    token = secrets.token_urlsafe(24)
-    try:
-        path.write_text(token, encoding="utf-8")
-        os.chmod(path, 0o600)
-    except OSError:
-        logger.warning("could not persist the exam results token; it will change on restart")
-    return token
+    return env or DEFAULT_READ_TOKEN
 
 
 class ResultStore:

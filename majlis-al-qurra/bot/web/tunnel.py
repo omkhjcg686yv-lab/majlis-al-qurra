@@ -33,6 +33,7 @@ _ARCH = {
 
 _process: asyncio.subprocess.Process | None = None
 _public_url: str | None = None
+_via: str = ""
 
 
 def public_url() -> str | None:
@@ -142,8 +143,8 @@ async def start_localhost_run(port: int, timeout: float = 45.0) -> str | None:
 
 async def start_public_tunnel(port: int, timeout: float = 45.0) -> str | None:
     """يجرّب cloudflared ثم localhost.run، ويعيد أصل الرابط (بلا مسار)."""
-    global _public_url
-    for starter, name in ((start_cloudflared, "cloudflared"), (start_localhost_run, "localhost.run")):
+    global _public_url, _via
+    for starter, name in ((start_cloudflared, "cloudflared"), (start_localhost_run, "localhostrun")):
         try:
             url = await starter(port, timeout)
         except Exception:  # noqa: BLE001
@@ -151,10 +152,15 @@ async def start_public_tunnel(port: int, timeout: float = 45.0) -> str | None:
             url = None
         if url:
             _public_url = url.rstrip("/")
+            _via = name
             logger.info("public tunnel ready via %s: %s", name, _public_url)
             return _public_url
         logger.warning("tunnel: %s gave no url", name)
     return None
+
+
+def via() -> str:
+    return _via
 
 
 async def stop_tunnel() -> None:
