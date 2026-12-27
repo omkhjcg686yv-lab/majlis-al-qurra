@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import time
 
@@ -22,6 +23,7 @@ from bot.scheduler.inspirations import inspiration_loop
 from bot.scheduler.notifications import notification_loop
 from bot.services.hadith_bootstrap import ensure_hadith_library
 from bot.services.seed_service import seed_all
+from bot.web import exam_results
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,26 @@ def create_dispatcher() -> Dispatcher:
     dp.callback_query.outer_middleware(ClearStateMiddleware())
     dp.include_router(build_root_router())
     return dp
+
+
+async def start_exam_endpoint(bot: Bot, settings, port: int) -> None:
+    """خدمة HTTP صغيرة لاستقبال نتائج الامتحان، بجانب الاستقبال العادي."""
+    try:
+        await exam_results.serve(bot, settings.owner_id, port)
+    except Exception:  # noqa: BLE001 - فشل الخدمة لا يجوز أن يوقف البوت
+        logger.exception("exam endpoint failed to start; polling continues")
+        return
+    domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    if domain and settings.owner_id > 0:
+        try:
+            await bot.send_message(
+                settings.owner_id,
+                "🔗 <b>رابط استقبال نتائج الامتحان</b>\n"
+                f"<code>https://{domain}/api/exam-result</code>\n\n"
+                "هذا الرابط تُرسل إليه صفحة الامتحان نتيجة كل طالب.",
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("could not report the exam endpoint url")
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
@@ -100,6 +122,14 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     background_tasks.append(asyncio.create_task(notification_loop(bot, session_factory), name="notifications"))
     background_tasks.append(asyncio.create_task(inspiration_loop(bot, session_factory), name="inspirations"))
     background_tasks.append(asyncio.create_task(broadcast_loop(bot, session_factory), name="broadcasts"))
+    # استقبال النتائج في وضع الاستقبال العادي فقط: في وضع الويب هوك المنفذ محجوز
+    if not get_settings().webhook_enabled:
+        port = int(os.getenv("PORT") or get_settings().webhook_port)
+        background_tasks.append(
+            asyncio.create_task(
+                start_exam_endpoint(bot, get_settings(), port), name="exam_endpoint"
+            )
+        )
 
 
 async def on_shutdown(background_tasks: list[asyncio.Task]) -> None:

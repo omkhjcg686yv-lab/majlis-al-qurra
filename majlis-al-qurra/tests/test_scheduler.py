@@ -308,14 +308,15 @@ async def test_no_catch_up_burst_right_after_a_restart(session, user, monkeypatc
 
 
 async def test_inspiration_slot_started_before_boot_is_not_sent(session, user, monkeypatch):
+    """فترة بدأت قبل الإقلاع تُستهلك بلا إرسال، فلا سبام عند إعادة النشر."""
     from datetime import datetime, timezone as tz
 
     from bot.scheduler import boot, inspirations
 
-    now_utc = datetime.now(tz.utc)
+    # 12:00 بتوقيت الرياض: داخل فترات الإرسال، والبوت أقلع في هذه اللحظة
+    now_utc = datetime(2026, 12, 27, 9, 30, tzinfo=tz.utc)
     monkeypatch.setattr(boot, "BOOT_AT_UTC", now_utc)
     bot = FakeBot()
     await inspirations.check_user(bot, session, user, now_utc)
     assert bot.sent == []
-    # الفترة استُهلكت: لا إعادة محاولة كل دقيقة
     assert (user.settings_json or {}).get("periodic_last_slot")
