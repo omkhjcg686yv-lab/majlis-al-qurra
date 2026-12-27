@@ -561,18 +561,15 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
                 )
             except Exception:  # noqa: BLE001
                 status_msg = None
-        source, local_path, _compressed = await actions_service.prepare_audio_source(url)
-        audio_input = (
-            FSInputFile(str(source), filename=f"surah_{surah_number}_{reciter.slug}.mp3")
-            if isinstance(source, Path)
-            else source
-        )
-        sent = await callback.message.answer_audio(
-            audio=audio_input,
+        # يرسل من الرابط، وإن عجز تيليجرام عن جلبه ينزّله البوت ويرفعه بنفسه
+        sent, local_path = await actions_service.send_audio_smart(
+            callback.message,
+            url,
             title=f"سورة {info.name}",
             performer=reciter.name_ar,
             caption=caption,
             reply_markup=kb.as_markup(),
+            filename=f"surah_{surah_number}_{reciter.slug}.mp3",
         )
         file_id = getattr(getattr(sent, "audio", None), "file_id", None)
         if file_id:
@@ -583,18 +580,23 @@ async def _send_surah_audio(callback: CallbackQuery, session: AsyncSession, db_u
         await _notify_audio_failure(callback, f"{exc}")
     except TelegramBadRequest as exc:
         logger.warning("telegram rejected audio reciter=%s surah=%s: %s", reciter.slug, surah_number, exc)
-        detail = str(exc).lower()
-        if "too big" in detail or "large" in detail:
+        if actions_service.is_size_error(str(exc).lower()):
             text = (
                 "التلاوة أكبر من حد تيليجرام (50 ميجابايت) حتى بعد الضغط. "
                 "جرّب سورة أقصر من قائمة السور."
             )
         else:
-            text = "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل."
+            text = (
+                "تعذّر إرسال التلاوة الآن من خادمها. جرّب مرة أخرى بعد قليل، "
+                "أو اختر سورة أخرى من نفس القارئ."
+            )
         await _notify_audio_failure(callback, text)
     except Exception:  # noqa: BLE001
         logger.exception("Failed to send surah audio reciter=%s surah=%s", reciter.slug, surah_number)
-        await _notify_audio_failure(callback, "تعذّر إرسال الملف الصوتي، حاول مرة أخرى بعد قليل.")
+        await _notify_audio_failure(
+            callback,
+            "تعذّر تجهيز التلاوة وإرسالها الآن. جرّب سورة أخرى، أو أعد المحاولة بعد قليل.",
+        )
     finally:
         actions_service._cleanup_local(local_path)
         if status_msg is not None:

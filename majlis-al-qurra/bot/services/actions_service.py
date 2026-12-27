@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import FSInputFile, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select
@@ -632,7 +633,7 @@ async def _download_audio(url: str, dest: Path) -> None:
                     fh.write(chunk)
 
 
-async def prepare_audio_source(url: str) -> tuple[str | Path, Path | None, bool]:
+async def prepare_audio_source(url: str, force_local: bool = False) -> tuple[str | Path, Path | None, bool]:
     """يرجع مصدر الصوت للإرسال، ومسارًا محليًا مؤقتًا للحذف إن جرى ضغط الملف.
 
     الضغط يجري من الرابط مباشرة (ffmpeg يقرأ HTTP)، فلا نكتب نسخة من الملف
@@ -640,8 +641,30 @@ async def prepare_audio_source(url: str) -> tuple[str | Path, Path | None, bool]
     وإن رفض الخادم البث المباشر ننزّل الملف ثم نضغطه، ونحذف كل شيء في كل مسار.
     """
     size = await _head_size(url)
-    if size is not None and size <= SAFE_AUDIO_BYTES:
+    if size is not None and size <= SAFE_AUDIO_BYTES and not force_local:
         return url, None, False
+    if force_local and size is not None and size <= SAFE_AUDIO_BYTES:
+        # تيليجرام عجز عن جلب الرابط: ننزّل النسخة نفسها ونرفعها بلا ضغط
+        AUDIO_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        _purge_stale_tmp()
+        if _free_bytes(AUDIO_TMP_DIR) < size + 8 * 1024 * 1024:
+            raise AudioPrepError(
+                "المساحة المؤقتة على الخادم لا تكفي لتجهيز هذه التلاوة الآن. "
+                "جرّب سورة أقصر أو أعد المحاولة بعد قليل."
+            )
+        src = AUDIO_TMP_DIR / f"src_{uuid.uuid4().hex}.mp3"
+        try:
+            await _download_audio(url, src)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                src.unlink()
+            except OSError:
+                pass
+            logger.exception("audio download failed for %s", url)
+            raise AudioPrepError(
+                "تعذّر تنزيل التلاوة من خادمها الآن. جرّب سورة أخرى أو أعد المحاولة بعد قليل."
+            ) from exc
+        return src, src, False
     if not ffmpeg_ready():
         logger.error("ffmpeg/ffprobe غير مثبّتين في الصورة: لا يمكن ضغط التلاوات الطويلة.")
         raise AudioPrepError(
@@ -693,6 +716,91 @@ async def prepare_audio_source(url: str) -> tuple[str | Path, Path | None, bool]
         ) from exc
     finally:
         _cleanup(src)
+
+
+# أخطاء تيليجرام التي تعني «لم أستطع جلب الملف من الرابط» — الحل: نرفعه بأنفسنا
+_URL_FETCH_ERRORS = (
+    "failed to get http url content",
+    "wrong file identifier",
+    "http url specified",
+    "wrong remote file identifier",
+    "webpage",
+    "unsupported url protocol",
+    "failed to get url content",
+)
+# أخطاء تعني تجاوز حد الحجم (تيليجرام يكتبها أحيانًا FILE_TOO_BIG بشرطة سفلية)
+_SIZE_ERRORS = (
+    "too big",
+    "too_big",
+    "too large",
+    "file_too_big",
+    "request entity too large",
+    "entity too large",
+    "413",
+)
+
+
+def _is_url_fetch_error(detail: str) -> bool:
+    return any(marker in detail for marker in _URL_FETCH_ERRORS)
+
+
+def is_size_error(detail: str) -> bool:
+    return any(marker in detail for marker in _SIZE_ERRORS)
+
+
+async def send_audio_smart(
+    message,
+    url: str,
+    *,
+    title: str,
+    performer: str,
+    caption: str,
+    reply_markup=None,
+    filename: str | None = None,
+) -> tuple[object, Path | None]:
+    """يرسل التلاوة من رابطها، وإن عجز تيليجرام عن جلب الرابط ينزّلها ويرفعها من الخادم.
+
+    يرجع (الرسالة المرسلة، مسار الملف المؤقت) — تنظيم الملف على المستدعي عبر
+    _cleanup_local. يرفع TelegramBadRequest كما هي لو فشل المسارَان.
+    """
+    source, local_path, _compressed = await prepare_audio_source(url)
+    audio_input = (
+        FSInputFile(str(source), filename=filename)
+        if isinstance(source, Path)
+        else source
+    )
+    try:
+        sent = await message.answer_audio(
+            audio=audio_input,
+            title=title,
+            performer=performer,
+            caption=caption,
+            reply_markup=reply_markup,
+        )
+        return sent, local_path
+    except TelegramBadRequest as exc:
+        detail = str(exc).lower()
+        # إما أن تيليجرام لم يستطع جلب الرابط، أو أن مسار الرابط له حد حجم أصغر
+        # من حد الرفع المباشر — في الحالتين نرفع الملف بأنفسنا مرة واحدة
+        if isinstance(audio_input, FSInputFile) or not (
+            _is_url_fetch_error(detail) or is_size_error(detail)
+        ):
+            raise
+        logger.warning(
+            "telegram could not fetch audio url (%s); downloading and uploading it instead: %s",
+            exc,
+            url,
+        )
+        _cleanup_local(local_path)
+        source, local_path, _compressed = await prepare_audio_source(url, force_local=True)
+        sent = await message.answer_audio(
+            audio=FSInputFile(str(source), filename=filename),
+            title=title,
+            performer=performer,
+            caption=caption,
+            reply_markup=reply_markup,
+        )
+        return sent, local_path
 
 
 def _cleanup_local(path: Path | None) -> None:
@@ -783,14 +891,14 @@ async def send_surah_recitation(
                 )
             except Exception:  # noqa: BLE001
                 status_msg = None
-        source, local_path, compressed = await prepare_audio_source(url)
-        audio_input = FSInputFile(str(source), filename=f"surah_{info.number}_{rec.slug}.mp3") if isinstance(source, Path) else source
-        await message.answer_audio(
-            audio=audio_input,
+        _sent, local_path = await send_audio_smart(
+            message,
+            url,
             title=f"سورة {info.name}",
             performer=rec.name_ar,
             caption=caption,
             reply_markup=kb.as_markup(),
+            filename=f"surah_{info.number}_{rec.slug}.mp3",
         )
     except AudioPrepError as exc:
         return {"ok": False, "message": f"{exc}"}
