@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database.models import DailyWird, User
 from bot.scheduler import boot
-from bot.services import prayer_service
+from bot.services import prayer_service, wird_service
 from bot.services.http import HttpError
 
 logger = logging.getLogger(__name__)
@@ -177,12 +177,15 @@ async def check_user(
             elif await claim("wird", NOTIF_MIN_GAP):
                 user.last_sent_wird = local_date
                 await session.commit()
+                streak = await wird_service.streak(session, user.id, local_date)
+                streak_line = f"\n🔥 سلسلتك: {streak} يوم متواصل — لا تكسرها اليوم." if streak else ""
                 await _send_safe(
                     bot,
                     user.id,
                     f"📖 <b>تذكير الورد اليومي</b>\n\n"
                     f"أنجزت {done} من {target} صفحة اليوم.\n"
-                    f"بقي {max(0, target - done)} صفحة — اجعل لنفسك وردًا من كتاب الله اليوم.",
+                    f"بقي {max(0, target - done)} صفحة — اجعل لنفسك وردًا من كتاب الله اليوم."
+                    f"{streak_line}",
                     _kb("ad:wird", "📿 وردي اليومي"),
                 )
 

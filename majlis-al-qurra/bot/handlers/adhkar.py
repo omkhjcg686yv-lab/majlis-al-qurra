@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database.models import DailyWird, Dhikr, DhikrCategory, Favorite
 from bot.keyboards.common import back_home, nav_kb
+from bot.services import wird_service
 from bot.services.stats_service import record_event
 
 router = Router(name="adhkar")
@@ -262,20 +263,34 @@ async def _get_or_create_wird(session: AsyncSession, db_user) -> DailyWird:
 async def wird_home(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
     await callback.answer()
     wird = await _get_or_create_wird(session, db_user)
+    streak = await wird_service.streak(session, db_user.id, wird.day)
+    best = await wird_service.best_streak(session, db_user.id, wird.day)
+    done = wird_service.is_done(wird)
+    remaining = max(0, wird.pages_target - wird.pages_done)
     kb = InlineKeyboardBuilder()
     kb.button(text="✅ قرأت صفحة (+1)", callback_data="ad:wird:inc")
+    if not done:
+        kb.button(text="🏁 أتممت ورد اليوم", callback_data="ad:wird:done")
     kb.button(text="🎯 الهدف اليومي", callback_data="ad:wird:target")
     kb.button(text="⏰ وقت التذكير", callback_data="ad:wird:time")
     kb.button(text=f"{'🔔 التذكير مفعّل' if db_user.notif_wird else '🔕 التذكير متوقف'}", callback_data="ad:wird:toggle")
     kb.button(text="📅 سجل الأيام", callback_data="ad:wird:history")
     kb.adjust(2)
     kb.row(*nav_kb("m:adhkar"))
+    best_line = f" · أفضل سلسلة: {best} يوم" if best > streak else ""
+    state_line = (
+        "✅ أتممت ورد اليوم، بارك الله فيك."
+        if done
+        else f"⬜ باقي {remaining} صفحة لإتمام ورد اليوم."
+    )
     text = (
         "🌅 <b>ورد اليوم</b>\n\n"
         f"📖 القرآن: {wird.pages_done} / {wird.pages_target} صفحة\n"
+        f"🔥 سلسلتك: <b>{streak}</b> يوم{best_line}\n"
+        f"{state_line}\n"
         f"⏰ وقت التذكير: {db_user.wird_reminder_time}\n"
         f"🔔 حالة التذكير: {'مفعّل' if db_user.notif_wird else 'متوقف'}\n\n"
-        "تابع إنجازك اليومي ولا تترك يومك بلا ورد."
+        "السلسلة تكبر كل يوم تُتمّ فيه وردك، وتنكسر بيوم واحد بلا ورد."
     )
     await callback.message.edit_text(text, reply_markup=kb.as_markup())
 
@@ -285,7 +300,24 @@ async def wird_inc(callback: CallbackQuery, session: AsyncSession, db_user) -> N
     wird = await _get_or_create_wird(session, db_user)
     wird.pages_done += 1
     db_user.last_page = min(604, max(1, db_user.last_page + 1))
-    await callback.answer(f"✅ الإنجاز اليوم: {wird.pages_done}/{wird.pages_target}")
+    awarded = await wird_service.award_if_complete(session, db_user, wird)
+    note = f" + {awarded} نقطة" if awarded else ""
+    await callback.answer(f"✅ الإنجاز اليوم: {wird.pages_done}/{wird.pages_target}{note}")
+    await wird_home(callback, session, db_user)
+
+
+@router.callback_query(F.data == "ad:wird:done")
+async def wird_done(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    """إغلاق ورد اليوم بضغطة واحدة، مع نقاط الإتمام مرة واحدة في اليوم."""
+    await callback.answer()
+    wird = await _get_or_create_wird(session, db_user)
+    if not wird_service.is_done(wird):
+        wird.pages_done = max(1, wird.pages_target)
+    db_user.last_page = min(604, max(1, db_user.last_page))
+    awarded = await wird_service.award_if_complete(session, db_user, wird)
+    await record_event(session, db_user.id, "wird_done", wird.day.isoformat())
+    if awarded:
+        await callback.answer(f"🏁 أتممت ورد اليوم! + {awarded} نقطة")
     await wird_home(callback, session, db_user)
 
 
