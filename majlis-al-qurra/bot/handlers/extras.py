@@ -39,6 +39,7 @@ from bot.content.extras import (
 from bot.content.surahs import SURAH_BY_NUMBER, SURAHS
 from bot.database.models import (
     DailyWird,
+    PointsEntry,
     Dhikr,
     Favorite,
     Hadith,
@@ -47,7 +48,7 @@ from bot.database.models import (
     TasbihCounter,
 )
 from bot.keyboards.common import nav_kb
-from bot.services import daily_question, prayer_service, quran_service
+from bot.services import daily_question, points_service, prayer_service, quran_service, wird_service
 from bot.services.card_service import CardError, render_ayah_card
 from bot.services.http import HttpError
 from bot.services.stats_service import record_event
@@ -627,6 +628,28 @@ async def extras_card_of(callback: CallbackQuery) -> None:
 
 # ---------- مسابقة القرآن ----------
 
+QUIZ_DAILY_AWARDS = 3
+
+
+async def _award_quiz_points(session: AsyncSession, db_user, score: int) -> int:
+    """نقاط المسابقة تدخل دفتر النقاط الحقيقي، بحد 3 مسابقات مكافأة في اليوم."""
+    if score <= 0:
+        return 0
+    today = _today()
+    count = (
+        await session.execute(
+            select(func.count(PointsEntry.id)).where(
+                PointsEntry.user_id == db_user.id,
+                PointsEntry.reason == "quiz",
+                PointsEntry.note == today.isoformat(),
+            )
+        )
+    ).scalar_one()
+    if int(count) >= QUIZ_DAILY_AWARDS:
+        return 0
+    await points_service.add(session, db_user.id, int(score), "quiz", note=today.isoformat())
+    return int(score)
+
 def _build_quiz(count: int = 5) -> list[dict]:
     """مولّد الأسئلة مشترك مع سؤال اليوم (bot.services.daily_question)."""
     return daily_question.build_questions(count)
@@ -688,9 +711,10 @@ async def extras_quiz_answer(callback: CallbackQuery, session: AsyncSession, db_
     if next_idx >= len(questions):
         score = quiz_session["score"]
         prefs["quiz_session"] = None
-        prefs["quiz_points"] = int(prefs.get("quiz_points", 0)) + score
         prefs["quiz_best"] = max(int(prefs.get("quiz_best", 0)), score)
         _save_prefs(db_user, prefs)
+        awarded = await _award_quiz_points(session, db_user, score)
+        balance = await points_service.balance(session, db_user.id)
         await record_event(session, db_user.id, "quiz_done", str(score))
         grade = "ممتاز! ما شاء الله 🌟" if score >= 4 else ("جيد جدًا، واصل 💪" if score >= 3 else "راجع وستتحسن بإذن الله 🌱")
         kb = InlineKeyboardBuilder()
@@ -699,7 +723,9 @@ async def extras_quiz_answer(callback: CallbackQuery, session: AsyncSession, db_
                InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
         await callback.message.edit_text(
             f"🏆 <b>انتهت المسابقة!</b>\n\nنتيجتك: <b>{score}/{len(questions)}</b>\n{grade}\n\n"
-            f"مجموع نقاطك: {prefs['quiz_points']} · أفضل نتيجة: {prefs['quiz_best']}",
+            f"💰 نقاطك الآن: {balance}"
+            + (f" (+{awarded} من هذه المسابقة)" if awarded else " (لا نقاط جديدة اليوم)")
+            + f"\n🏅 أفضل نتيجة: {prefs['quiz_best']}/5",
             reply_markup=kb.as_markup(),
         )
         return
@@ -1581,7 +1607,8 @@ async def _collect_stats(session: AsyncSession, db_user) -> dict:
         "khatma_pages": int(khatma_pages),
         "wird_done": today_wird.pages_done if today_wird else 0,
         "wird_target": today_wird.pages_target if today_wird else (db_user.wird_pages_target or 1),
-        "quiz_points": int(prefs.get("quiz_points", 0)),
+        "points": await points_service.balance(session, db_user.id),
+        "wird_streak": await wird_service.streak(session, db_user.id, _today()),
         "quiz_best": int(prefs.get("quiz_best", 0)),
         "fasting": len(prefs.get("fasting_days") or []),
         "dhikr40_streak": int((prefs.get("dhikr40") or {}).get("streak", 0)),
@@ -1605,11 +1632,12 @@ async def extras_stats(callback: CallbackQuery, session: AsyncSession, db_user) 
         f"📿 إجمالي التسبيحات: <b>{st['tasbih_total']}</b>\n"
         f"❤️ عناصر المفضلة: <b>{st['favorites']}</b>\n"
         f"📖 الختمات النشطة: <b>{st['khatmas']}</b> (صفحات: {st['khatma_pages']})\n"
-        f"🌅 ورد اليوم: <b>{st['wird_done']}/{st['wird_target']}</b> صفحة\n"
+        f"🌅 ورد اليوم: <b>{st['wird_done']}/{st['wird_target']}</b> صفحة · 🔥 سلسلة {st['wird_streak']} يوم\n"
+        f"💰 نقاطي: <b>{st['points']}</b>\n"
         f"🕌 صلوات اليوم: <b>{st['prayers_today']}/5</b>\n"
         f"🌙 أيام الصيام المسجلة: <b>{st['fasting']}</b>\n"
         f"🔥 تحدي 40 يومًا: سلسلة {st['dhikr40_streak']} · إجمالي {st['dhikr40_total']}\n"
-        f"🏆 المسابقة: نقاط {st['quiz_points']} · أفضل نتيجة {st['quiz_best']}/5\n"
+        f"🏆 المسابقة: أفضل نتيجة {st['quiz_best']}/5\n"
         f"🤲 أدعية محفوظة: {st['duas']} · 📝 تدبرات: {st['notes']} · 🎯 أهداف: {st['goals']} · ✅ مهام: {st['tasks']}"
     )
     await callback.message.edit_text(text, reply_markup=kb.as_markup())

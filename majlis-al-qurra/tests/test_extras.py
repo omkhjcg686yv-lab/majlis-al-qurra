@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from bot.content.seed_haram import HARAM_VIDEOS
-from bot.database.models import HaramMedia, User
+from bot.database.models import HaramMedia, PointsEntry, User
 from tests.test_flows import (  # noqa: F401
     _callback_update,
     _message_update,
@@ -112,7 +112,28 @@ async def test_quiz_flow_and_points(dp, bot, session_factory):
     assert "انتهت المسابقة" in edits[-1].text
     async with session_factory() as s:
         u = (await s.execute(select(User).where(User.id == 8001))).scalar_one()
-        assert "quiz_points" in u.settings_json
+        # أفضل نتيجة تبقى في الإعدادات، والنقاط تدخل دفتر النقاط الحقيقي
+        assert "quiz_best" in u.settings_json
+        entries = (
+            await s.execute(
+                select(PointsEntry).where(
+                    PointsEntry.user_id == 8001, PointsEntry.reason == "quiz"
+                )
+            )
+        ).scalars().all()
+        assert sum(e.delta for e in entries) >= 0
+
+
+async def test_quiz_points_go_to_ledger_with_daily_cap(session, user):
+    from bot.handlers import extras
+
+    assert await extras._award_quiz_points(session, user, 0) == 0
+    awarded = [await extras._award_quiz_points(session, user, 3) for _ in range(4)]
+    await session.commit()
+    assert awarded[:3] == [3, 3, 3]
+    assert awarded[3] == 0  # الحد اليومي 3 مسابقات مكافأة
+    from bot.services import points_service
+    assert await points_service.balance(session, user.id) == 9
 
 
 async def test_zakat_calculator(dp, bot):
