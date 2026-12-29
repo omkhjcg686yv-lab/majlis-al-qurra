@@ -327,3 +327,24 @@ async def test_seed_round_trip_restores_rows(session, tmp_path):
     items = mahafil_service.load_seed(path)
     assert len(items) == 3
     assert items[0]["collection"] == "muadh"
+
+
+async def test_committed_seed_merges_at_boot_and_is_idempotent(session):
+    """بذرة معاذ الملتزمة في المستودع: تُدمج كاملة عند الإقلاع، والإقلاع التالي يتخطاها."""
+    items = mahafil_service.load_seed(mahafil_service.MUADH_SEED_PATH)
+    assert items, "بذرة قسم معاذ غير موجودة في المستودع"
+
+    first = await mahafil_service.sync_muadh_seed(session)
+    await session.commit()
+    assert first["skipped"] is False
+    assert await mahafil_service.muadh_total(session) == len(items)
+
+    rows = (
+        await session.execute(select(MahfilRecording).where(MahfilRecording.collection == "muadh"))
+    ).scalars().all()
+    assert all(row.file_id for row in rows)
+    assert all((row.title or "").strip() for row in rows)
+
+    second = await mahafil_service.sync_muadh_seed(session)
+    assert second["skipped"] is True
+    assert second["total"] == len(items)

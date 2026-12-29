@@ -462,15 +462,27 @@ async def merge_seed(
     """يدمج البذرة مع ما استُورد مباشرة: لا تكرار، والمعرّف الحيّ يبقى الأحدث."""
     records = load_seed() if items is None else items
     added = known = 0
+    # استعلام واحد لكل 500 معرّف بدل استعلام لكل عنصر: آلاف الصفوف عند الإقلاع
+    wanted = [(item.get("file_unique_id") or "").strip() for item in records]
+    existing: dict[str, MahfilRecording | None] = {}
+    for start in range(0, len(wanted), 500):
+        chunk = [uid for uid in wanted[start : start + 500] if uid]
+        if not chunk:
+            continue
+        rows = (
+            await session.execute(
+                select(MahfilRecording).where(MahfilRecording.file_unique_id.in_(chunk))
+            )
+        ).scalars().all()
+        for row in rows:
+            existing[row.file_unique_id] = row
     for item in records:
         unique = (item.get("file_unique_id") or "").strip()
         if not unique:
             continue
-        row = (
-            await session.execute(
-                select(MahfilRecording).where(MahfilRecording.file_unique_id == unique)
-            )
-        ).scalar_one_or_none()
+        if unique in existing and existing[unique] is None:
+            continue  # مكرر داخل البذرة نفسها
+        row = existing.get(unique)
         reciter = reciter_slug(item.get("reciter")) or DEFAULT_RECITER
         if row is None:
             session.add(
@@ -492,6 +504,7 @@ async def merge_seed(
                     file_size=item.get("file_size"),
                 )
             )
+            existing[unique] = None
             added += 1
         else:
             # صفّ حيّ موجود: لا نستبدل مرجعه بمرجع قديم من البذرة
