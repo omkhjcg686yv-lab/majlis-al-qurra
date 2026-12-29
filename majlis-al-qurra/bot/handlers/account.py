@@ -24,6 +24,7 @@ from bot.database.models import (
     UserEvent,
 )
 from bot.keyboards.common import back_home, nav_kb
+from bot.services import points_service
 from bot.services.stats_service import record_event
 
 router = Router(name="account")
@@ -43,6 +44,10 @@ async def account_home(callback: CallbackQuery, session: AsyncSession, db_user) 
         )
     ).scalar_one()
     joined = db_user.joined_at.strftime("%Y-%m-%d") if db_user.joined_at else "—"
+    balance = await points_service.balance(session, db_user.id)
+    invited = await points_service.referral_count(session, db_user.id)
+    cfg = await points_service.settings(session)
+    link = await points_service.share_link(callback.bot, db_user.id)
     text = (
         "⚙️ <b>حسابي وإعداداتي</b>\n\n"
         f"👤 الاسم: {html.escape(name)}\n"
@@ -51,8 +56,15 @@ async def account_home(callback: CallbackQuery, session: AsyncSession, db_user) 
         f"🏙️ المدينة: {html.escape(db_user.city)}\n"
         f"🕰️ المنطقة الزمنية: {html.escape(db_user.timezone)}\n"
         f"❤️ المفضلة: {favs} · 📿 ختمات نشطة: {khatmas}\n"
+        f"💰 نقاطي: <b>{balance}</b> · 👥 أصدقاء دعوتهم: <b>{invited}</b>\n\n"
+        f"🎁 رابط دعوتك (كل صديق جديد: +{cfg['referral_reward']} نقطة):\n"
+        f"<code>{html.escape(link)}</code>\n"
     )
     kb = InlineKeyboardBuilder()
+    kb.button(
+        text="🎁 ادعُ صديقًا",
+        url=f"https://t.me/share/url?url={link}&text=جرّب بوت مجلس القراء",
+    )
     kb.button(text="🔔 الإشعارات", callback_data="ad:notif")
     kb.button(text="🏙️ المدينة والمنطقة الزمنية", callback_data="pr:city")
     kb.button(text="🕌 مواقيت الصلاة", callback_data="m:prayer")

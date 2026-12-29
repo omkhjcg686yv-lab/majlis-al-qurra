@@ -158,3 +158,13 @@ async def outstanding(session: AsyncSession) -> int:
         await session.execute(select(func.coalesce(func.sum(PointsEntry.delta), 0)))
     ).scalar_one()
     return int(total)
+
+
+async def share_link(bot, user_id: int) -> str:
+    """رابط دعوة المستخدم: يفتح البوت بمعرّف المُحيل."""
+    try:
+        me = await bot.me()
+        username = me.username
+    except Exception:  # noqa: BLE001 - اسم البوت احتياطي عند فشل الاستعلام
+        username = "MajlisAlQurraBot"
+    return f"https://t.me/{username}?start=ref_{user_id}"
