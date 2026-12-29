@@ -108,7 +108,18 @@ async def import_document(message: Message, session: AsyncSession, db_user) -> N
 async def import_photo(message: Message, session: AsyncSession, db_user) -> None:
     if not is_owner(message.from_user.id):
         raise SkipHandler
-    await _skip(message, "صور (غير مدعومة بعد)")
+    await _skip(message, "صور (مش فيديو)")
+
+
+@router.message(F.text, ~F.text.startswith("/"))
+async def import_text_skip(message: Message, session: AsyncSession, db_user) -> None:
+    """منشور نصي محوّل من المالك: يُحسب في الملخص كمتخطّى، ولا يبتلع أي رسالة أخرى."""
+    if not is_owner(message.from_user.id):
+        raise SkipHandler
+    username, chat_title = _forwarded_chat(message)
+    if not username and not chat_title:
+        raise SkipHandler
+    await _skip(message, "نصوص (مش فيديو)")
 
 
 async def _skip(message: Message, reason: str) -> None:
@@ -155,9 +166,7 @@ async def _handle_import(message: Message, session: AsyncSession) -> None:
     if collection == mahafil_service.MUADH:
         # قسم معاذ لا يمرّ على مسار المحافل إطلاقًا: لا قارئ ولا وصف تلاوة
         tags = mahafil_service.hashtags_in(message.caption)
-        title = mahafil_service.muadh_title(
-            message.caption, file_name=file_name, index=index
-        )
+        title = mahafil_service.muadh_title(message.caption, index=index)
         # السلسلة تُكوَّن من هاشتاق صريح فقط: لا تُستنتج من أول كلمات العنوان
         series = (
             mahafil_service.series_from_hashtags(tags)
@@ -272,11 +281,11 @@ def _summary_text(state: dict) -> str:
         parts.append(f"ℹ️ موجود من قبل: <b>{known}</b>")
     if restored:
         parts.append(f"♻️ استُعيد: <b>{restored}</b>")
-    lines = ["📥 <b>نتيجة استيراد المحافل</b>", " · ".join(parts)]
+    lines = ["📥 <b>نتيجة الاستيراد</b>", " · ".join(parts)]
     if skipped:
         reasons = "، ".join(f"{name}: {count}" for name, count in skipped.items())
         lines.append(f"⏭ تُخطّي <b>{sum(skipped.values())}</b> — {html.escape(reasons)}")
-    lines.append("لعرضها: محافل القراء ← القارئ ← القسم.")
+    lines.append("لعرضها: القسم المناسب في القائمة الرئيسية.")
     return "\n".join(lines)
 
 

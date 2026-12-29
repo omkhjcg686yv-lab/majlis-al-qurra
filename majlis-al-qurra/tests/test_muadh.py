@@ -134,8 +134,75 @@ async def test_default_series_bucket_is_hidden_from_series_list(session):
 
 def test_muadh_title_never_uses_the_mahafil_parser():
     assert mahafil_service.muadh_title(None, index=12) == f"{mahafil_service.MUADH_TITLE} — 12"
-    assert mahafil_service.muadh_title(None, file_name="lecture.mp4", index=1) == "lecture"
     assert mahafil_service.muadh_title("  #معاذ  ", index=4) == f"{mahafil_service.MUADH_TITLE} — 4"
+
+
+def test_unreadable_captions_fall_back_to_neutral_title():
+    """أسماء ملفات ومجزوءات وأرقام ليست عناوين: تُستبدل بعنوان محايد."""
+    for raw in (
+        "AQNvOY2VVPZNIZsFFO1GYYL XWM9ymq No1OF4efTIFpv",
+        "AQOtPbT 7ig9FJOrOQUPBA3gizNw",
+        "12389421049318309",
+        "IMG_20261227_183004",
+    ):
+        assert mahafil_service.looks_unreadable_title(raw) is True
+        assert mahafil_service.muadh_title(raw, index=7) == f"{mahafil_service.MUADH_TITLE} — 7"
+    # العناوين العربية المقروءة تبقى كما هي
+    assert mahafil_service.muadh_title("شرح كتاب التوحيد (2)", index=7) == "شرح كتاب التوحيد (2)"
+
+
+def _forwarded_photo_update(user_id: int) -> Update:
+    from aiogram.types import PhotoSize
+
+    return Update(
+        update_id=95,
+        message=Message(
+            message_id=60,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user_id, type="private"),
+            from_user=TgUser(id=user_id, is_bot=False, first_name="المالك"),
+            photo=[PhotoSize(file_id="P1", file_unique_id="PU1", width=800, height=600)],
+            forward_origin=MessageOriginChannel(
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=-1001, type="channel", title="فيديوهات معاذ عليان", username="moazvideos"),
+                message_id=9,
+            ),
+        ),
+    )
+
+
+def _forwarded_text_update(user_id: int, text: str) -> Update:
+    return Update(
+        update_id=96,
+        message=Message(
+            message_id=61,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user_id, type="private"),
+            from_user=TgUser(id=user_id, is_bot=False, first_name="المالك"),
+            text=text,
+            forward_origin=MessageOriginChannel(
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=-1001, type="channel", title="فيديوهات معاذ عليان", username="moazvideos"),
+                message_id=10,
+            ),
+        ),
+    )
+
+
+async def test_skipped_items_are_counted_in_the_summary(dp, bot):
+    from bot.handlers import mahafil as mahafil_module
+    from aiogram.methods import SendMessage
+
+    await dp.feed_update(bot, _forwarded_photo_update(7001))
+    await dp.feed_update(bot, _forwarded_text_update(7001, "منشور نصي بلا فيديو"))
+    bot.session.calls.clear()
+    await mahafil_module.flush_batch(7001)
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends, "لم يُرسل ملخص الاستيراد"
+    text = sends[-1].text
+    assert "تُخطّي" in text
+    assert "صور" in text
+    assert "نصوص" in text
 
 
 async def test_mahafil_import_keeps_its_own_collection(session, user):

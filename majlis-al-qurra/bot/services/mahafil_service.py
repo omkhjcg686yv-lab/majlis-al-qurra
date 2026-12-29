@@ -870,18 +870,42 @@ def clean_muadh_title(raw: str | None) -> str:
     return text[:200]
 
 
-def muadh_title(raw: str | None, *, file_name: str | None = None, index: int | None = None) -> str:
-    """عنوان قسم معاذ: نص المنشور، ثم اسم الملف، ثم عنوان محايد.
+def looks_unreadable_title(text: str | None) -> bool:
+    """عنوان غير مقروء: تجزئة أو أرقام متسلسلة أو لاتيني عشوائي بلا كلمات.
 
-    لا نستعمل مسار المحافل هنا: لا اسم قارئ ولا وصف تلاوة، لأن المحتوى ليس تلاوة.
+    عنوان مثل ``AQNvOY2VVPZNIZsFFO1GYYL XWM9ymq`` أو ``12389421049318309``
+    ليس عنوانًا، ويُستبدل بالعنوان المحايد بدل عرض نص لا يفهمه أحد.
+    """
+    t = (text or "").strip()
+    if not t:
+        return True
+    letters = [ch for ch in t if ch.isalpha()]
+    digits = sum(1 for ch in t if ch.isdigit())
+    if letters:
+        latin = sum(1 for ch in letters if ch.isascii())
+        if latin / len(letters) > 0.6:
+            return True
+    else:
+        return True
+    if digits / len(t) > 0.4:
+        return True
+    if re.search(r"\d{6,}", t):
+        return True
+    words = t.split()
+    if len(words) == 1 and len(t) > 14:
+        return True
+    return False
+
+
+def muadh_title(raw: str | None, *, index: int | None = None) -> str:
+    """عنوان قسم معاذ: نص المنشور فقط، وإلا عنوان محايد.
+
+    لا اسم ملف خام ولا مسار المحافل: لا قارئ ولا وصف تلاوة، فالمحتوى ليس تلاوة.
     """
     for line in (raw or "").splitlines():
         cleaned = clean_muadh_title(line)
-        if cleaned:
+        if cleaned and not looks_unreadable_title(cleaned):
             return cleaned
-    stem = clean_muadh_title(_strip_extension(file_name))
-    if stem:
-        return stem
     if index is not None:
         return f"{MUADH_TITLE} — {index}"
     return MUADH_TITLE
