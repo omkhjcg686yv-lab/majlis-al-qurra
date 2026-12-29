@@ -124,3 +124,50 @@ def render_ayah_card(surah_name: str, surah_number: int, ayah_number: int, text:
     os.close(fd)
     img.save(path, format="PNG")
     return path
+
+
+CERT_SIZE = (1080, 760)
+
+
+def render_certificate(title: str, name: str, lines: list[str], footer: str) -> str:
+    """شهادة إنجاز كصورة PNG بنفس هوية بطاقة الآية، وتعيد مسار ملف مؤقت."""
+    try:
+        import arabic_reshaper  # noqa: F401
+        from bidi.algorithm import get_display  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        raise CardError("مكتبة تشكيل الحروف العربية غير مثبتة.") from exc
+
+    font_path = _font_path()
+    width, height = CERT_SIZE
+    img = Image.new("RGB", CERT_SIZE, (8, 28, 32))
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / height
+        draw.line(
+            [(0, y), (width, y)],
+            fill=(int(8 + 6 * t), int(46 - 24 * t), int(44 - 14 * t)),
+        )
+
+    gold = (212, 175, 55)
+    draw.rounded_rectangle([28, 28, width - 28, height - 28], radius=32, outline=gold, width=4)
+    draw.rounded_rectangle([44, 44, width - 44, height - 44], radius=26, outline=(120, 100, 40), width=2)
+
+    title_font = ImageFont.truetype(str(font_path), 54)
+    name_font = ImageFont.truetype(str(font_path), 68)
+    line_font = ImageFont.truetype(str(font_path), 34)
+    foot_font = ImageFont.truetype(str(font_path), 26)
+
+    draw.text((width // 2, 140), _shape(title), font=title_font, fill=gold, anchor="mm")
+    draw.text((width // 2, 260), _shape(name), font=name_font, fill=(255, 255, 255), anchor="mm")
+    draw.line([(width // 2 - 220, 320), (width // 2 + 220, 320)], fill=gold, width=3)
+
+    y = 390
+    for line in lines[:6]:
+        draw.text((width // 2, y), _shape(line), font=line_font, fill=(226, 232, 230), anchor="mm")
+        y += 58
+    draw.text((width // 2, height - 90), _shape(footer), font=foot_font, fill=(200, 200, 200), anchor="mm")
+
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+    handle.close()
+    img.save(handle.name, "PNG")
+    return handle.name

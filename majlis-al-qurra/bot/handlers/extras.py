@@ -49,7 +49,7 @@ from bot.database.models import (
 )
 from bot.keyboards.common import nav_kb
 from bot.services import daily_question, points_service, prayer_service, quran_service, wird_service
-from bot.services.card_service import CardError, render_ayah_card
+from bot.services.card_service import CardError, render_ayah_card, render_certificate
 from bot.services.http import HttpError
 from bot.services.stats_service import record_event
 
@@ -119,6 +119,7 @@ HUB_PAGES: list[list[tuple[str, str]]] = [
         ("📝 دفتر تدبراتي", "x:list:notes"),
         ("🎯 أهدافي", "x:list:goals"),
         ("✅ مهامي الإيمانية", "x:list:tasks"),
+        ("🏅 شهادة إنجازي", "x:cert"),
         ("📊 إحصائياتي الإيمانية", "x:stats"),
         ("🏅 إنجازاتي", "x:badges"),
     ],
@@ -736,6 +737,78 @@ async def extras_quiz_answer(callback: CallbackQuery, session: AsyncSession, db_
         _quiz_question_text(quiz_session, next_idx),
         reply_markup=_quiz_kb(quiz_session, next_idx),
     )
+
+
+# ---------- شهادة إنجاز ----------
+
+CERT_MILESTONE = 3
+
+
+async def _certificate_lines(session: AsyncSession, db_user) -> tuple[list[str], bool]:
+    st = await _collect_stats(session, db_user)
+    lines: list[str] = []
+    # بلا رموز تعبيرية: خط الشهادة لا يحتوي رسومًا لها فتظهر مربعات فارغة
+    if st["wird_streak"]:
+        lines.append(f"سلسلة ورد متواصلة: {st['wird_streak']} يوم")
+    if st["points"]:
+        lines.append(f"رصيد النقاط: {st['points']} نقطة")
+    if st["quiz_best"]:
+        lines.append(f"أفضل نتيجة في المسابقة: {st['quiz_best']}/5")
+    if st["khatma_pages"]:
+        lines.append(f"صفحات قرأتها في ختماتك: {st['khatma_pages']}")
+    earned = (
+        st["wird_streak"] >= CERT_MILESTONE
+        or st["quiz_best"] >= CERT_MILESTONE
+        or st["points"] >= 10
+    )
+    return lines, earned
+
+
+@router.callback_query(F.data == "x:cert")
+async def extras_certificate(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    lines, earned = await _certificate_lines(session, db_user)
+    if not earned:
+        kb = InlineKeyboardBuilder()
+        kb.row(
+            InlineKeyboardButton(text="🌅 ورد اليوم", callback_data="ad:wird"),
+            InlineKeyboardButton(text="❓ سؤال اليوم", callback_data="x:daily"),
+        )
+        kb.row(*_footer("x:home:3"))
+        await callback.message.edit_text(
+            "🏅 <b>شهادة الإنجاز</b>\n\n"
+            "الشهادة تُفتح بعد أول إنجاز حقيقي: سلسلة ورد 3 أيام، أو نتيجة 3/5 في المسابقة، أو 10 نقاط.\n\n"
+            "ابدأ بورд اليوم أو سؤال اليوم، وارجع هنا.",
+            reply_markup=kb.as_markup(),
+        )
+        return
+    name = " ".join(p for p in [db_user.first_name, db_user.last_name] if p) or "طالب العلم"
+    today = datetime.now(timezone.utc).date()
+    months = [
+        "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+        "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+    ]
+    stamp = f"{today.day} {months[today.month - 1]} {today.year}"
+    path = None
+    try:
+        path = render_certificate(
+            "شهادة إنجاز",
+            name,
+            lines,
+            f"مجلس القراء · {stamp}",
+        )
+        await callback.message.answer_photo(
+            FSInputFile(path), caption="🏅 شهادة إنجازك — شاركها مع من تحب."
+        )
+        await record_event(session, db_user.id, "certificate")
+    except CardError:
+        await callback.message.answer("⚠️ تعذّر توليد الشهادة حاليًا. حاول مرة أخرى.")
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 # ---------- سؤال اليوم ----------
