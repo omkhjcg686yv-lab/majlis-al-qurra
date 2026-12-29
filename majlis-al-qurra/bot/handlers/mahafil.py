@@ -117,6 +117,29 @@ async def _skip(message: Message, reason: str) -> None:
     _schedule_summary(message.from_user.id)
 
 
+def _forwarded_chat(message: Message) -> tuple[str | None, str | None]:
+    """(اسم المستخدم، العنوان) للقناة أو الجروب الذي جاء منه المنشور المحوّل."""
+    chat = getattr(message, "forward_from_chat", None)
+    if chat is not None:
+        return getattr(chat, "username", None), getattr(chat, "title", None)
+    origin = getattr(message, "forward_origin", None)
+    chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+    if chat is not None:
+        return getattr(chat, "username", None), getattr(chat, "title", None)
+    return None, None
+
+
+def _collection_of(message: Message) -> tuple[str, str | None]:
+    """يحدد المجموعة: قسم معاذ لتحويل قنواته أو لوسم #معاذ، وإلا قسم المحافل."""
+    username, chat_title = _forwarded_chat(message)
+    source = (username or chat_title or "").strip() or None
+    detected = mahafil_service.collection_for_chat(username, chat_title)
+    caption = message.caption or ""
+    if detected is None and ("#معاذ" in caption or "معاذ عليان" in caption):
+        detected = mahafil_service.MUADH
+    return detected or mahafil_service.MAHAFIL, source
+
+
 async def _handle_import(message: Message, session: AsyncSession) -> None:
     if not is_owner(message.from_user.id):
         await message.answer("إضافة المحافل إلى البوت متاحة للمالك فقط.")
@@ -135,14 +158,28 @@ async def _handle_import(message: Message, session: AsyncSession) -> None:
         index=index,
         default_section=default_section,
     )
+    collection, source_channel = _collection_of(message)
+    title = parsed["title"]
+    series = None
+    if collection == mahafil_service.MUADH:
+        if not title or title.startswith("تسجيل"):
+            title = (file_name or "").strip() or f"{mahafil_service.MUADH_TITLE} — {index}"
+        series = (
+            mahafil_service.series_from_hashtags(parsed["hashtags"])
+            or mahafil_service.series_from_title(title)
+            or mahafil_service.MUADH_DEFAULT_SERIES
+        )
     outcome = await mahafil_service.import_recording(
         session,
         file_id=file_id,
         file_unique_id=file_unique_id,
-        title=parsed["title"],
+        title=title,
         media_kind=kind,
         reciter=reciter,
         section=parsed["section"],
+        collection=collection,
+        series=series,
+        source_channel=source_channel,
         surah_number=parsed["surah_number"],
         ayah_from=parsed["ayah_from"],
         ayah_to=parsed["ayah_to"],

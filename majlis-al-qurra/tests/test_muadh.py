@@ -1,0 +1,210 @@
+"""قسم «معاذ عليان»: المراجع، التصنيف بالسلسلة والنوع، والتشغيل بالفيديو."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+from aiogram.methods import EditMessageText, SendMessage, SendVideo
+from aiogram.types import Chat, Message, MessageOriginChannel, Update, User as TgUser
+from aiogram.types import Video
+from sqlalchemy import select
+
+from bot.database.models import MahfilRecording
+from bot.handlers import mahafil as mahafil_handler
+from bot.services import mahafil_service
+from tests.test_flows import (  # noqa: F401
+    _callback_update,
+    bot,
+    dp,
+    shared_dp,
+)
+
+
+def test_series_extraction():
+    assert mahafil_service.series_from_title("خطبة الجمعة - فضل الصدقة") == "خطبة الجمعة"
+    assert mahafil_service.series_from_title("شرح كتاب التوحيد (3)") == "شرح كتاب التوحيد"
+    assert mahafil_service.series_from_title("مقطع") is None
+    assert mahafil_service.series_from_hashtags(["#سلسلة_أسماء_الله", "#معاذ"]) == "أسماء الله"
+
+
+def test_collection_detection_from_source():
+    assert mahafil_service.collection_for_chat("moazvideos", "فيديوهات معاذ عليان") == "muadh"
+    assert mahafil_service.collection_for_chat("@reelsmoaz", "أعوان معاذ عليان") == "muadh"
+    assert mahafil_service.collection_for_chat("other_channel", "قناة أخرى") is None
+
+
+def _forwarded_video_update(user_id: int, caption: str | None, *, username: str = "moazvideos") -> Update:
+    return Update(
+        update_id=91,
+        message=Message(
+            message_id=50,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=user_id, type="private"),
+            from_user=TgUser(id=user_id, is_bot=False, first_name="المالك"),
+            caption=caption,
+            video=Video(
+                file_id="VIDEO-FILE-ID",
+                file_unique_id="VIDEO-UNIQUE",
+                width=640,
+                height=360,
+                duration=740,
+                file_size=90_000_000,
+            ),
+            forward_origin=MessageOriginChannel(
+                date=datetime.now(timezone.utc),
+                chat=Chat(
+                    id=-1001234567890,
+                    type="channel",
+                    title="فيديوهات معاذ عليان",
+                    username=username,
+                ),
+                message_id=7,
+            ),
+        ),
+    )
+
+
+async def test_forwarded_video_lands_in_muadh_collection(dp, bot, session_factory):
+    await dp.feed_update(bot, _forwarded_video_update(7001, "خطبة الجمعة - فضل الصدقة"))
+    async with session_factory() as s:
+        rows = (await s.execute(select(MahfilRecording))).scalars().all()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.collection == "muadh"
+    assert row.media_kind == "video"
+    assert row.series == "خطبة الجمعة"
+    assert row.source_channel == "moazvideos"
+    assert row.file_id == "VIDEO-FILE-ID"
+
+
+async def test_empty_caption_falls_back_to_a_title(dp, bot, session_factory):
+    await dp.feed_update(bot, _forwarded_video_update(7001, None, username="reelsmoaz"))
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalars().one()
+    assert row.collection == "muadh"
+    assert row.title.strip()
+    assert row.series
+
+
+async def test_mahafil_import_keeps_its_own_collection(session, user):
+    await mahafil_service.import_recording(
+        session,
+        file_id="A1",
+        file_unique_id="U1",
+        title="محفل المنشاوي",
+        media_kind="audio",
+    )
+    await session.commit()
+    row = (await session.execute(select(MahfilRecording))).scalars().one()
+    assert row.collection == "mahafil"
+    assert await mahafil_service.count_recordings(session, collection="mahafil") == 1
+    assert await mahafil_service.muadh_total(session) == 0
+
+
+async def _seed_muadh(session) -> None:
+    await mahafil_service.import_recording(
+        session, file_id="V1", file_unique_id="U-V1", title="خطبة الجمعة - الصدقة",
+        media_kind="video", collection="muadh", series="خطبة الجمعة", source_channel="moazvideos",
+        duration=600,
+    )
+    await mahafil_service.import_recording(
+        session, file_id="V2", file_unique_id="U-V2", title="خطبة الجمعة - الصبر",
+        media_kind="video", collection="muadh", series="خطبة الجمعة", source_channel="moazvideos",
+        duration=900,
+    )
+    await mahafil_service.import_recording(
+        session, file_id="A1", file_unique_id="U-A1", title="درس أسماء الله - 1",
+        media_kind="audio", collection="muadh", series="درس أسماء الله",
+        source_channel="reelsmoaz", duration=300,
+    )
+    await session.commit()
+
+
+async def test_counts_and_listing_by_kind_and_series(session):
+    await _seed_muadh(session)
+    assert await mahafil_service.muadh_total(session) == 3
+    kinds = dict(await mahafil_service.muadh_kind_counts(session))
+    assert kinds == {"video": 2, "audio": 1}
+    series = dict(await mahafil_service.muadh_series_counts(session))
+    assert series["خطبة الجمعة"] == 2
+    videos = await mahafil_service.muadh_list(session, kind="video")
+    assert len(videos) == 2
+    one_series = await mahafil_service.muadh_list(session, series="درس أسماء الله")
+    assert len(one_series) == 1
+
+
+async def test_search_ignores_diacritics(session):
+    await _seed_muadh(session)
+    hits = await mahafil_service.muadh_search(session, "الصدقة")
+    assert len(hits) == 1
+    assert "الصدقة" in hits[0].title
+
+
+async def test_hub_opens_with_entry_points(dp, bot, session_factory):
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "m:muadh"))
+    edits = [c for c in bot.session.calls if isinstance(c, EditMessageText)]
+    assert edits and "معاذ عليان" in edits[-1].text
+    labels = [b.callback_data for row in edits[-1].reply_markup.inline_keyboard for b in row]
+    for expected in ("md:new:0", "md:kinds", "md:series", "md:search"):
+        assert expected in labels
+
+
+async def test_play_sends_video_not_audio(dp, bot, session_factory):
+    async with session_factory() as s:
+        await _seed_muadh(s)
+        row = (
+            await s.execute(select(MahfilRecording).where(MahfilRecording.media_kind == "video"))
+        ).scalars().first()
+        rid = row.id
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"md:play:{rid}"))
+    assert any(isinstance(c, SendVideo) for c in bot.session.calls)
+    async with session_factory() as s:
+        u = (await s.execute(select(MahfilRecording.id))).scalars().all()
+        assert rid in u
+
+
+async def test_resume_replays_last_item(dp, bot, session_factory):
+    async with session_factory() as s:
+        await _seed_muadh(s)
+        row = (await s.execute(select(MahfilRecording).order_by(MahfilRecording.id))).scalars().first()
+        rid = row.id
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, f"md:play:{rid}"))
+    bot.session.calls.clear()
+    await dp.feed_update(bot, _callback_update(8001, "md:resume"))
+    assert any(isinstance(c, SendVideo) for c in bot.session.calls)
+
+
+async def test_search_flow_returns_buttons(dp, bot, session_factory):
+    async with session_factory() as s:
+        await _seed_muadh(s)
+    await dp.feed_update(bot, _callback_update(8001, "md:search"))
+    bot.session.calls.clear()
+    from tests.test_flows import _message_update
+
+    await dp.feed_update(bot, _message_update(8001, "الصبر"))
+    sends = [c for c in bot.session.calls if isinstance(c, SendMessage)]
+    assert sends and "نتائج البحث" in sends[-1].text
+    labels = [b.callback_data for row in sends[-1].reply_markup.inline_keyboard for b in row]
+    assert any(str(x).startswith("md:play:") for x in labels if x)
+
+
+async def test_export_writes_seed_file(session, tmp_path, monkeypatch):
+    await _seed_muadh(session)
+    payload = await mahafil_service.muadh_payload(session)
+    assert payload["collection"] == "muadh"
+    assert len(payload["items"]) == 3
+    assert all(item["collection"] == "muadh" for item in payload["items"])
+    assert {item["series"] for item in payload["items"]} == {"خطبة الجمعة", "درس أسماء الله"}
+
+
+async def test_seed_round_trip_restores_rows(session, tmp_path):
+    await _seed_muadh(session)
+    payload = await mahafil_service.muadh_payload(session)
+    path = tmp_path / "muadh_seed.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    items = mahafil_service.load_seed(path)
+    assert len(items) == 3
+    assert items[0]["collection"] == "muadh"

@@ -136,6 +136,11 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     # الإقلاع العادي لا يعيد إدخال البذرة ولا بناء الفهرس إن لم تتغيّر
     started = time.monotonic()
     seed_state = await mahafil_service.sync_seed(session)
+    # بذرة قسم معاذ إن كانت ملتزمة في المستودع
+    try:
+        await mahafil_service.sync_muadh_seed(session)
+    except Exception:  # noqa: BLE001 - بذرة معاذ لا تمنع الإقلاع
+        logger.exception("Muadh seed merge failed")
     if seed_state["skipped"]:
         logger.info(
             "Mahafil seed unchanged (%s items): merge and index skipped in %.1fs",

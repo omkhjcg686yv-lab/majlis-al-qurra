@@ -42,6 +42,7 @@ MENU_GROUPS: list[dict] = [
     },
     # المحافل تبقى ضغطة واحدة: 2181 تسجيلًا لا تُخفى خلف قائمة
     {"key": "mahafil", "title": "🕌 محافل القراء", "direct": "q:mahafil:0"},
+    {"key": "muadh", "title": "🎙️ معاذ عليان", "direct": "m:muadh"},
     {"key": "hadith", "title": "📜 الحديث الشريف", "direct": "m:hadith"},
     {
         "key": "adhkar",
@@ -112,7 +113,11 @@ def page_row(prefix: str, page: int, pages: int) -> list[InlineKeyboardButton]:
 
 
 def main_menu(user_id: int) -> InlineKeyboardMarkup:
-    """ثمانية مداخل على الأكثر، اثنان في كل صف، ولوحة المالك وحدها آخرًا."""
+    """تسعة مداخل على الأكثر، اثنان في كل صف، ولوحة المالك وحدها آخرًا.
+
+    القسم التاسع «معاذ عليان» أضافه المالك كمدخل مستقل، فبقي كل مدخل ظاهرًا
+    بدل حشره داخل مجموعة قائمة.
+    """
     kb = InlineKeyboardBuilder()
     for group in MENU_GROUPS:
         kb.button(

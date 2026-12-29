@@ -338,9 +338,11 @@ async def test_main_menu_is_a_grid_of_at_most_eight_entries(dp, bot):
     await dp.feed_update(bot, _message_update(8001, "/start", update_id=701))
     sends = [c for c in bot.session.calls if isinstance(c, (SendMessage, SendPhoto))]
     rows = sends[-1].reply_markup.inline_keyboard
-    assert len(MENU_GROUPS) <= 8
+    # تسعة مداخل: القسم التاسع «معاذ عليان» أضافه المالك كمدخل مستقل
+    assert len(MENU_GROUPS) <= 9
     assert all(len(row) <= 2 for row in rows), [len(r) for r in rows]
-    assert len(rows) <= 4, [len(r) for r in rows]
+    # خمسة صفوف: المدخل التاسع «معاذ عليان» أضافه المالك، فبقي كل مدخل ظاهرًا
+    assert len(rows) <= 5, [len(r) for r in rows]
     labels = [b.text for row in rows for b in row]
     assert len(labels) == len(MENU_GROUPS)
 

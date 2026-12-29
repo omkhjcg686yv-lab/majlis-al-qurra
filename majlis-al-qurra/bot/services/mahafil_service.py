@@ -204,7 +204,9 @@ async def set_default_reciter(session: AsyncSession, reciter: str) -> None:
     await session.flush()
 
 
-async def count_recordings(session: AsyncSession, reciter: str | None = None) -> int:
+async def count_recordings(
+    session: AsyncSession, reciter: str | None = None, collection: str | None = None
+) -> int:
     query = select(func.count(MahfilRecording.id))
     if reciter is not None:
         query = query.where(MahfilRecording.reciter == reciter)
@@ -259,6 +261,9 @@ async def import_recording(
     media_kind: str,
     reciter: str = DEFAULT_RECITER,
     section: str = "unsorted",
+    collection: str = "mahafil",
+    series: str | None = None,
+    source_channel: str | None = None,
     surah_number: int | None = None,
     ayah_from: int | None = None,
     ayah_to: int | None = None,
@@ -282,6 +287,9 @@ async def import_recording(
                 media_kind=media_kind,
                 reciter=reciter,
                 section=section,
+                collection=collection,
+                series=series,
+                source_channel=source_channel,
                 surah_number=surah_number,
                 ayah_from=ayah_from,
                 ayah_to=ayah_to,
@@ -352,6 +360,9 @@ def seed_payload(rows: list[MahfilRecording]) -> dict:
                 "hashtags": row.hashtags.split() if row.hashtags else [],
                 "duration": row.duration,
                 "file_size": row.file_size,
+                "collection": row.collection,
+                "series": row.series,
+                "source_channel": row.source_channel,
             }
             for row in rows
         ],
@@ -445,7 +456,9 @@ async def sync_seed(session: AsyncSession) -> dict:
     }
 
 
-async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> dict:
+async def merge_seed(
+    session: AsyncSession, items: list[dict] | None = None, collection: str = "mahafil"
+) -> dict:
     """يدمج البذرة مع ما استُورد مباشرة: لا تكرار، والمعرّف الحيّ يبقى الأحدث."""
     records = load_seed() if items is None else items
     added = known = 0
@@ -468,6 +481,9 @@ async def merge_seed(session: AsyncSession, items: list[dict] | None = None) -> 
                     title=(item.get("title") or "").strip() or RECITER_TITLE,
                     media_kind=(item.get("media_kind") or "audio"),
                     section=(item.get("section") or "unsorted"),
+                    collection=(item.get("collection") or collection),
+                    series=item.get("series"),
+                    source_channel=item.get("source_channel"),
                     surah_number=item.get("surah_number"),
                     ayah_from=item.get("ayah_from"),
                     ayah_to=item.get("ayah_to"),
@@ -810,3 +826,214 @@ async def count_for_surah(
             MahfilRecording, MahfilRecording.id == MahfilRecordingSurah.recording_id
         ).where(MahfilRecording.reciter == reciter)
     return (await session.execute(query)).scalar_one()
+
+
+# ---------------------------------------------------------------------------
+# قسم «معاذ عليان»: نفس نموذج المراجع، بمجموعة محتوى مستقلة
+# ---------------------------------------------------------------------------
+
+MAHAFIL = "mahafil"
+MUADH = "muadh"
+MUADH_TITLE = "معاذ عليان"
+MUADH_DEFAULT_SERIES = "بلا سلسلة"
+MUADH_KIND_LABELS: dict[str, str] = {
+    "video": "فيديو",
+    "audio": "صوت",
+    "voice": "رسالة صوتية",
+    "document": "ملف",
+}
+# مصادر معاذ عليان المعروفة: تُطابق اسم مستخدم القناة أو الجروب
+MUADH_SOURCES = {"moazvideos", "reelsmoaz"}
+MUADH_SEED_PATH = Path(__file__).resolve().parent.parent / "content" / "muadh_seed.json"
+MUADH_SEED_STATE_KEY = "muadh_seed_state"
+
+_SERIES_SPLIT_RE = re.compile(r"\s*[|•·:،]\s*|\s+[-–—]\s+")
+_SERIES_EPISODE_RE = re.compile(
+    r"[\s\-–—:(\[]*(?:الحلقة|حلقات|الجزء|حلقة|جزء)?\s*[\d٠-٩]+\s*[)\]]*\s*$"
+)
+
+
+def series_from_title(title: str | None) -> str | None:
+    """اسم السلسلة من العنوان: المقطع الأول قبل الفاصل، بلا رقم حلقة في آخره."""
+    text = (title or "").strip()
+    if not text:
+        return None
+    parts = _SERIES_SPLIT_RE.split(text, maxsplit=1)
+    first = parts[0].strip()
+    had_separator = len(parts) > 1
+    first = _SERIES_EPISODE_RE.sub("", first).strip(" -–—:،|")
+    if len(first) < 3:
+        return None
+    # كلمة واحدة بلا فاصل ليست سلسلة، بل عنوان مقطع مفرد
+    if not had_separator and len(first.split()) < 2:
+        return None
+    return first[:120]
+
+
+def series_from_hashtags(tags: list[str] | None) -> str | None:
+    """اسم السلسلة من هاشتاق مثل #سلسلة_أسماء_الله (الوسم قد يأتي بعلامة #)."""
+    for tag in tags or []:
+        cleaned = (tag or "").lstrip("#")
+        if cleaned.startswith("سلسلة_"):
+            return cleaned[len("سلسلة_"):].replace("_", " ").strip()[:120] or None
+    return None
+
+
+def collection_for_chat(username: str | None, title: str | None) -> str | None:
+    """يحدد المجموعة من مصدر التحويل: قنوات/جروبات معاذ عليان."""
+    handle = (username or "").lstrip("@").lower()
+    if handle in MUADH_SOURCES:
+        return MUADH
+    if title and "معاذ" in title and "عليان" in title:
+        return MUADH
+    return None
+
+
+def _muadh_conditions(kind: str | None = None, series: str | None = None) -> list:
+    conditions = [MahfilRecording.collection == MUADH]
+    if kind:
+        conditions.append(MahfilRecording.media_kind == kind)
+    if series:
+        conditions.append(MahfilRecording.series == series)
+    return conditions
+
+
+async def muadh_total(session: AsyncSession) -> int:
+    return int(
+        (
+            await session.execute(
+                select(func.count(MahfilRecording.id)).where(
+                    MahfilRecording.collection == MUADH
+                )
+            )
+        ).scalar_one()
+    )
+
+
+async def muadh_kind_counts(session: AsyncSession) -> list[tuple[str, int]]:
+    rows = (
+        await session.execute(
+            select(MahfilRecording.media_kind, func.count(MahfilRecording.id))
+            .where(MahfilRecording.collection == MUADH)
+            .group_by(MahfilRecording.media_kind)
+        )
+    ).all()
+    counts = {kind: int(total) for kind, total in rows}
+    ordered = [(kind, counts[kind]) for kind in MUADH_KIND_LABELS if counts.get(kind)]
+    for kind, total in counts.items():
+        if kind not in MUADH_KIND_LABELS and total:
+            ordered.append((kind, total))
+    return ordered
+
+
+async def muadh_series_counts(
+    session: AsyncSession, limit: int = 10
+) -> list[tuple[str, int]]:
+    rows = (
+        await session.execute(
+            select(MahfilRecording.series, func.count(MahfilRecording.id))
+            .where(MahfilRecording.collection == MUADH)
+            .group_by(MahfilRecording.series)
+            .order_by(func.count(MahfilRecording.id).desc())
+        )
+    ).all()
+    out: list[tuple[str, int]] = []
+    for series, total in rows:
+        if not series:
+            continue
+        out.append((series, int(total)))
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def muadh_count(
+    session: AsyncSession, *, kind: str | None = None, series: str | None = None
+) -> int:
+    query = select(func.count(MahfilRecording.id))
+    for condition in _muadh_conditions(kind, series):
+        query = query.where(condition)
+    return int((await session.execute(query)).scalar_one())
+
+
+async def muadh_list(
+    session: AsyncSession,
+    *,
+    kind: str | None = None,
+    series: str | None = None,
+    offset: int = 0,
+    limit: int = 6,
+) -> list[MahfilRecording]:
+    """الأحدث أولًا: القسم محاضرات ومقاطع، فالتاريخ هو الترتيب الطبيعي."""
+    query = select(MahfilRecording)
+    for condition in _muadh_conditions(kind, series):
+        query = query.where(condition)
+    query = query.order_by(MahfilRecording.id.desc()).offset(offset).limit(limit)
+    return list((await session.execute(query)).scalars().all())
+
+
+async def muadh_search(
+    session: AsyncSession, query: str, limit: int = 10
+) -> list[MahfilRecording]:
+    """بحث في العنوان والسلسلة والهاشتاجات، بتجاهل التشكيل والهمزات."""
+    needle = strip_diacritics(_normalise(query or "")).strip()
+    if len(needle) < 2:
+        return []
+    rows = list(
+        (
+            await session.execute(
+                select(MahfilRecording)
+                .where(MahfilRecording.collection == MUADH)
+                .order_by(MahfilRecording.id.desc())
+                .limit(3000)
+            )
+        ).scalars().all()
+    )
+    hits: list[MahfilRecording] = []
+    for row in rows:
+        haystack = strip_diacritics(
+            _normalise(f"{row.title} {row.series or ''} {row.hashtags or ''}")
+        )
+        if needle in haystack:
+            hits.append(row)
+            if len(hits) >= limit:
+                break
+    return hits
+
+
+async def muadh_payload(session: AsyncSession) -> dict:
+    rows = list(
+        (
+            await session.execute(
+                select(MahfilRecording)
+                .where(MahfilRecording.collection == MUADH)
+                .order_by(MahfilRecording.id)
+            )
+        ).scalars().all()
+    )
+    payload = seed_payload(rows)
+    payload["collection"] = MUADH
+    return payload
+
+
+async def sync_muadh_seed(session: AsyncSession) -> dict:
+    """يدمج بذرة معاذ الملتزمة في المستودع إن تغيّرت، فلا تضيع مع أول deploy."""
+    if not MUADH_SEED_PATH.exists():
+        return {"skipped": True, "total": await muadh_total(session)}
+    try:
+        digest = hashlib.sha256(MUADH_SEED_PATH.read_bytes()).hexdigest()
+    except OSError:
+        return {"skipped": True, "total": await muadh_total(session)}
+    setting = await session.get(AppSetting, MUADH_SEED_STATE_KEY)
+    state = dict(setting.value or {}) if setting else {}
+    total = await muadh_total(session)
+    if state.get("sha") == digest and state.get("count") == total and total:
+        return {"skipped": True, "total": total}
+    merged = await merge_seed(session, load_seed(MUADH_SEED_PATH), collection=MUADH)
+    value = {"sha": digest, "count": await muadh_total(session)}
+    if setting is None:
+        session.add(AppSetting(key=MUADH_SEED_STATE_KEY, value=value))
+    else:
+        setting.value = value
+    await session.flush()
+    return {"skipped": False, "total": value["count"], "merged": merged}

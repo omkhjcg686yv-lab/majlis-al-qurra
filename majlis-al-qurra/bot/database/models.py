@@ -551,6 +551,12 @@ class MahfilRecording(Base):
     hashtags: Mapped[str] = mapped_column(Text, default="")
     duration: Mapped[int | None] = mapped_column(Integer, nullable=True)
     file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # مجموعة المحتوى: محافل القرآن أو قسم معاذ عليان
+    collection: Mapped[str] = mapped_column(String(16), default="mahafil", index=True)
+    # السلسلة أو البرنامج الذي ينتمي إليه العنصر، تُستخرج من العنوان أو من هاشتاق
+    series: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    # القناة أو الجروب الذي جاء منه العنصر (اسم مستخدم أو عنوان)
+    source_channel: Mapped[str | None] = mapped_column(String(120), nullable=True)
     # رفض تيليجرام المعرّف: نحتاج إعادة توجيه من المالك
     needs_reimport: Mapped[bool] = mapped_column(Boolean, default=False)
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
