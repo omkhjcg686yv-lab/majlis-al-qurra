@@ -149,26 +149,38 @@ async def _handle_import(message: Message, session: AsyncSession) -> None:
         await _skip(message, "بلا ملف صوتي")
         return
     file_id, file_unique_id, kind, duration, file_size, file_name = media
-    default_section = await mahafil_service.get_default_section(session)
     reciter = await mahafil_service.get_default_reciter(session)
     index = await mahafil_service.count_recordings(session, reciter=reciter) + 1
-    parsed = mahafil_service.parse_caption(
-        message.caption,
-        file_name=file_name,
-        index=index,
-        default_section=default_section,
-    )
     collection, source_channel = _collection_of(message)
-    title = parsed["title"]
-    series = None
     if collection == mahafil_service.MUADH:
-        if not title or title.startswith("تسجيل"):
-            title = (file_name or "").strip() or f"{mahafil_service.MUADH_TITLE} — {index}"
+        # قسم معاذ لا يمرّ على مسار المحافل إطلاقًا: لا قارئ ولا وصف تلاوة
+        tags = mahafil_service.hashtags_in(message.caption)
+        title = mahafil_service.muadh_title(
+            message.caption, file_name=file_name, index=index
+        )
+        # السلسلة تُكوَّن من هاشتاق صريح فقط: لا تُستنتج من أول كلمات العنوان
         series = (
-            mahafil_service.series_from_hashtags(parsed["hashtags"])
-            or mahafil_service.series_from_title(title)
+            mahafil_service.series_from_hashtags(tags)
             or mahafil_service.MUADH_DEFAULT_SERIES
         )
+        parsed = {
+            "title": title,
+            "hashtags": tags,
+            "section": "unsorted",
+            "surah_number": None,
+            "ayah_from": None,
+            "ayah_to": None,
+        }
+    else:
+        default_section = await mahafil_service.get_default_section(session)
+        parsed = mahafil_service.parse_caption(
+            message.caption,
+            file_name=file_name,
+            index=index,
+            default_section=default_section,
+        )
+        title = parsed["title"]
+        series = None
     outcome = await mahafil_service.import_recording(
         session,
         file_id=file_id,

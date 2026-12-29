@@ -72,18 +72,70 @@ async def test_forwarded_video_lands_in_muadh_collection(dp, bot, session_factor
     row = rows[0]
     assert row.collection == "muadh"
     assert row.media_kind == "video"
-    assert row.series == "خطبة الجمعة"
+    # لا سلسلة تُستنتج من العنوان: تحتاج هاشتاقًا صريحًا
+    assert row.series == mahafil_service.MUADH_DEFAULT_SERIES
     assert row.source_channel == "moazvideos"
     assert row.file_id == "VIDEO-FILE-ID"
 
 
-async def test_empty_caption_falls_back_to_a_title(dp, bot, session_factory):
+async def test_empty_caption_gets_a_neutral_title(dp, bot, session_factory):
+    """بلا كابشن: عنوان محايد — لا اسم قارئ ولا وصف تلاوة من مسار المحافل."""
     await dp.feed_update(bot, _forwarded_video_update(7001, None, username="reelsmoaz"))
     async with session_factory() as s:
         row = (await s.execute(select(MahfilRecording))).scalars().one()
     assert row.collection == "muadh"
     assert row.title.strip()
     assert row.series
+    # منع الرجوع للباگ: لا عنوان قارئ ولا وصف تلاوة
+    assert mahafil_service.RECITER_TITLE not in row.title
+    assert "تلاوة" not in row.title
+    assert row.title == f"{mahafil_service.MUADH_TITLE} — 1"
+    assert row.surah_number is None
+    assert row.section == "unsorted"
+
+
+async def test_caption_title_is_used_without_hashtags(dp, bot, session_factory):
+    await dp.feed_update(
+        bot, _forwarded_video_update(7001, "شرح كتاب التوحيد (2)\n#معاذ", username="moazvideos")
+    )
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalars().one()
+    assert row.collection == "muadh"
+    assert row.title == "شرح كتاب التوحيد (2)"
+    assert "#" not in row.title
+    # السلسلة لا تُستنتج من العنوان: تحتاج هاشتاقًا صريحًا
+    assert row.series == mahafil_service.MUADH_DEFAULT_SERIES
+
+
+async def test_series_comes_only_from_an_explicit_hashtag(dp, bot, session_factory):
+    await dp.feed_update(
+        bot,
+        _forwarded_video_update(7001, "مسيحي (1)\n#سلسلة_حوارات_الأديان", username="moazvideos"),
+    )
+    async with session_factory() as s:
+        row = (await s.execute(select(MahfilRecording))).scalars().one()
+    assert row.title == "مسيحي (1)"
+    assert row.series == "حوارات الأديان"
+
+
+async def test_default_series_bucket_is_hidden_from_series_list(session):
+    await mahafil_service.import_recording(
+        session, file_id="X1", file_unique_id="U-X1", title="مقطع بلا سلسلة",
+        media_kind="video", collection="muadh", series=mahafil_service.MUADH_DEFAULT_SERIES,
+    )
+    await mahafil_service.import_recording(
+        session, file_id="X2", file_unique_id="U-X2", title="حلقة 1",
+        media_kind="video", collection="muadh", series="حوارات الأديان",
+    )
+    await session.commit()
+    names = [name for name, _count in await mahafil_service.muadh_series_counts(session)]
+    assert names == ["حوارات الأديان"]
+
+
+def test_muadh_title_never_uses_the_mahafil_parser():
+    assert mahafil_service.muadh_title(None, index=12) == f"{mahafil_service.MUADH_TITLE} — 12"
+    assert mahafil_service.muadh_title(None, file_name="lecture.mp4", index=1) == "lecture"
+    assert mahafil_service.muadh_title("  #معاذ  ", index=4) == f"{mahafil_service.MUADH_TITLE} — 4"
 
 
 async def test_mahafil_import_keeps_its_own_collection(session, user):

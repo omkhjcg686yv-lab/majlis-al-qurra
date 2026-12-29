@@ -835,7 +835,7 @@ async def count_for_surah(
 MAHAFIL = "mahafil"
 MUADH = "muadh"
 MUADH_TITLE = "معاذ عليان"
-MUADH_DEFAULT_SERIES = "بلا سلسلة"
+MUADH_DEFAULT_SERIES = "بدون سلسلة"
 MUADH_KIND_LABELS: dict[str, str] = {
     "video": "فيديو",
     "audio": "صوت",
@@ -851,6 +851,40 @@ _SERIES_SPLIT_RE = re.compile(r"\s*[|•·:،]\s*|\s+[-–—]\s+")
 _SERIES_EPISODE_RE = re.compile(
     r"[\s\-–—:(\[]*(?:الحلقة|حلقات|الجزء|حلقة|جزء)?\s*[\d٠-٩]+\s*[)\]]*\s*$"
 )
+
+
+_MUADH_TAG_RE = re.compile(r"#[^\s#]+")
+_MUADH_URL_RE = re.compile(r"https?://\S+")
+
+
+def hashtags_in(text: str | None) -> list[str]:
+    """الوسوم في نص منشور، بلا علامة #."""
+    return _HASHTAG_RE.findall(text or "")
+
+
+def clean_muadh_title(raw: str | None) -> str:
+    """عنوان من نص المنشور نفسه: بلا وسوم ولا روابط ولا أسطر زائدة."""
+    text = _MUADH_TAG_RE.sub(" ", raw or "")
+    text = _MUADH_URL_RE.sub(" ", text)
+    text = " ".join(text.split())
+    return text[:200]
+
+
+def muadh_title(raw: str | None, *, file_name: str | None = None, index: int | None = None) -> str:
+    """عنوان قسم معاذ: نص المنشور، ثم اسم الملف، ثم عنوان محايد.
+
+    لا نستعمل مسار المحافل هنا: لا اسم قارئ ولا وصف تلاوة، لأن المحتوى ليس تلاوة.
+    """
+    for line in (raw or "").splitlines():
+        cleaned = clean_muadh_title(line)
+        if cleaned:
+            return cleaned
+    stem = clean_muadh_title(_strip_extension(file_name))
+    if stem:
+        return stem
+    if index is not None:
+        return f"{MUADH_TITLE} — {index}"
+    return MUADH_TITLE
 
 
 def series_from_title(title: str | None) -> str | None:
@@ -939,7 +973,7 @@ async def muadh_series_counts(
     ).all()
     out: list[tuple[str, int]] = []
     for series, total in rows:
-        if not series:
+        if not series or series == MUADH_DEFAULT_SERIES:
             continue
         out.append((series, int(total)))
         if len(out) >= limit:
