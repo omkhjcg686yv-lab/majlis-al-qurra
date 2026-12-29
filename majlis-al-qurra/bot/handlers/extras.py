@@ -47,7 +47,7 @@ from bot.database.models import (
     TasbihCounter,
 )
 from bot.keyboards.common import nav_kb
-from bot.services import prayer_service, quran_service
+from bot.services import daily_question, prayer_service, quran_service
 from bot.services.card_service import CardError, render_ayah_card
 from bot.services.http import HttpError
 from bot.services.stats_service import record_event
@@ -69,6 +69,7 @@ class ExtrasStates(StatesGroup):
 
 HUB_PAGES: list[list[tuple[str, str]]] = [
     [
+        ("❓ سؤال اليوم", "x:daily"),
         ("🌅 آية اليوم", "x:ayah"),
         ("📖 تفسير آية", "x:tafsir"),
         ("🌐 ترجمة آية", "x:translate"),
@@ -627,41 +628,8 @@ async def extras_card_of(callback: CallbackQuery) -> None:
 # ---------- مسابقة القرآن ----------
 
 def _build_quiz(count: int = 5) -> list[dict]:
-    questions: list[dict] = []
-    sample = random.sample(SURAHS, min(len(SURAHS), count * 4))
-    for i in range(count):
-        s = sample[i]
-        kind = i % 4
-        if kind == 0:
-            opts = {s.ayahs}
-            while len(opts) < 4:
-                other = random.choice(SURAHS)
-                if other.number != s.number:
-                    opts.add(other.ayahs)
-            values = list(opts)
-            random.shuffle(values)
-            prompt = f"كم عدد آيات سورة {s.name}؟"
-            correct = s.ayahs
-            options = [f"{v} آية" for v in values]
-            answer = options.index(f"{correct} آية")
-        elif kind == 1:
-            pool = random.sample([x for x in SURAHS if x.number != s.number], 3)
-            options = [s.name] + [x.name for x in pool]
-            random.shuffle(options)
-            prompt = f"ما السورة التي ترتيبها {s.number} في المصحف؟"
-            answer = options.index(s.name)
-        elif kind == 2:
-            pool = random.sample([x for x in SURAHS if x.number != s.number], 3)
-            options = [str(s.number)] + [str(x.number) for x in pool]
-            random.shuffle(options)
-            prompt = f"ما رقم سورة {s.name} في المصحف؟"
-            answer = options.index(str(s.number))
-        else:
-            options = ["مكية", "مدنية"]
-            prompt = f"سورة {s.name} مكية أم مدنية؟"
-            answer = options.index(s.revelation if s.revelation in options else "مكية")
-        questions.append({"prompt": prompt, "options": options, "answer": answer})
-    return questions
+    """مولّد الأسئلة مشترك مع سؤال اليوم (bot.services.daily_question)."""
+    return daily_question.build_questions(count)
 
 
 def _quiz_kb(session: dict, qidx: int) -> InlineKeyboardMarkup:
@@ -742,6 +710,91 @@ async def extras_quiz_answer(callback: CallbackQuery, session: AsyncSession, db_
         _quiz_question_text(quiz_session, next_idx),
         reply_markup=_quiz_kb(quiz_session, next_idx),
     )
+
+
+# ---------- سؤال اليوم ----------
+
+_DAILY_LETTERS = ["أ", "ب", "ج", "د"]
+
+
+def _daily_kb(options: list[str]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for oi, opt in enumerate(options):
+        kb.button(text=f"{_DAILY_LETTERS[oi]}) {opt}", callback_data=f"x:daily:a:{oi}")
+    kb.adjust(2)
+    kb.row(
+        InlineKeyboardButton(text="🔙 المزيد", callback_data="x:home:0"),
+        InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"),
+    )
+    return kb.as_markup()
+
+
+async def _render_daily(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    day = datetime.now(timezone.utc).date()
+    question = daily_question.question_for(day)
+    answer = await daily_question.answer_for(session, db_user.id, day)
+    streak = await daily_question.correct_streak(session, db_user.id, day)
+    total, correct = await daily_question.totals(session, db_user.id)
+    lines = ["❓ <b>سؤال اليوم</b>", "", f"❓ {_esc(question['prompt'])}", ""]
+    if answer is None:
+        cfg = await daily_question.settings(session)
+        reward = f" — إجابة صحيحة بـ {cfg['points']} نقاط" if cfg["points"] else ""
+        lines.append(f"اختر إجابة واحدة، وعندك محاولة واحدة اليوم{reward}.")
+        markup = _daily_kb(question["options"])
+    else:
+        chosen = (
+            question["options"][answer.option]
+            if 0 <= answer.option < len(question["options"])
+            else "—"
+        )
+        lines.append(f"إجابتك: {_esc(chosen)}")
+        if answer.correct:
+            lines.append("✅ إجابة صحيحة، أحسنت.")
+        else:
+            lines.append(f"❌ الصحيح: {_esc(question['options'][question['answer']])}")
+        lines += [
+            "",
+            f"🔥 سلسلة الإجابات الصحيحة: <b>{streak}</b> يوم",
+            f"📊 حصيلتك: {correct} من {total} إجابة صحيحة",
+            "",
+            "سؤال جديد كل يوم بعد منتصف الليل بتوقيتك.",
+        ]
+        kb = InlineKeyboardBuilder()
+        kb.row(
+            InlineKeyboardButton(text="🏆 مسابقة القرآن", callback_data="x:quiz"),
+            InlineKeyboardButton(text="🔙 المزيد", callback_data="x:home:0"),
+        )
+        kb.row(InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))
+        markup = kb.as_markup()
+    await callback.message.edit_text("\n".join(lines), reply_markup=markup)
+
+
+@router.callback_query(F.data == "x:daily")
+async def extras_daily(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    await callback.answer()
+    await record_event(session, db_user.id, "daily_question_open")
+    await _render_daily(callback, session, db_user)
+
+
+@router.callback_query(F.data.startswith("x:daily:a:"))
+async def extras_daily_answer(callback: CallbackQuery, session: AsyncSession, db_user) -> None:
+    day = datetime.now(timezone.utc).date()
+    try:
+        option = int(callback.data.split(":")[3])
+    except (IndexError, ValueError):
+        option = -1
+    answer, awarded = await daily_question.record_answer(session, db_user, day, option)
+    if answer is None:
+        await callback.answer("أجبت على سؤال اليوم بالفعل. سؤال جديد غدًا.", show_alert=True)
+        return
+    await record_event(session, db_user.id, "daily_question_answer", "1" if answer.correct else "0")
+    if awarded:
+        await callback.answer(f"✅ إجابة صحيحة! + {awarded} نقطة")
+    elif answer.correct:
+        await callback.answer("✅ إجابة صحيحة.")
+    else:
+        await callback.answer("❌ ليست الإجابة الصحيحة.")
+    await _render_daily(callback, session, db_user)
 
 
 # ---------- تدريب الحفظ ----------

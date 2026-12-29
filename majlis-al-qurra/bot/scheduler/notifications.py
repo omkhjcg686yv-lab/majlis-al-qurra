@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.database.models import DailyWird, User
 from bot.scheduler import boot
-from bot.services import prayer_service, wird_service
+from bot.services import daily_question, prayer_service, wird_service
 from bot.services.http import HttpError
 
 logger = logging.getLogger(__name__)
@@ -24,6 +24,7 @@ CHECK_INTERVAL = 60
 MORNING_TARGET = time(7, 0)
 EVENING_TARGET = time(18, 0)
 NIGHT_TARGET = time(21, 30)
+DAILY_QUESTION_TARGET = time(12, 0)
 
 MORNING_TEXT = (
     "🌅 <b>أذكار الصباح</b>\n\n"
@@ -198,6 +199,24 @@ async def check_user(
             user.last_sent_night = local_date
             await session.commit()
             await _send_safe(bot, user.id, NIGHT_TEXT, _kb("m:adhkar", "🌙 فتح الأذكار"))
+
+        if settings.get("notif_daily_question", True) is not False and _due_now(
+            DAILY_QUESTION_TARGET, local_now
+        ):
+            if await claim("daily_q", NOTIF_MIN_GAP):
+                answered = await daily_question.answer_for(session, user.id, local_date)
+                if answered is None:
+                    question = daily_question.question_for(local_date)
+                    cfg = await daily_question.settings(session)
+                    reward = f" (إجابة صحيحة بـ {cfg['points']} نقاط)" if cfg["points"] else ""
+                    await _send_safe(
+                        bot,
+                        user.id,
+                        f"❓ <b>سؤال اليوم</b>\n\n"
+                        f"{html.escape(question['prompt'])}\n\n"
+                        f"عندك محاولة واحدة اليوم{reward}.",
+                        _kb("x:daily", "❓ أجب الآن"),
+                    )
 
     if user.notif_prayer:
         try:

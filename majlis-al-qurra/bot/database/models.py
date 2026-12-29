@@ -567,3 +567,20 @@ class MahfilRecordingSurah(Base):
 
     recording_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     surah_number: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+
+
+class DailyQuizAnswer(Base):
+    """إجابة سؤال اليوم: إجابة واحدة لكل مستخدم في اليوم، والسؤال نفسه للجميع."""
+
+    __tablename__ = "daily_quiz_answers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    day: Mapped[date] = mapped_column(Date)
+    option: Mapped[int] = mapped_column(Integer, default=-1)
+    correct: Mapped[bool] = mapped_column(Boolean, default=False)
+    answered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "day", name="uq_daily_quiz_user_day"),
+    )
