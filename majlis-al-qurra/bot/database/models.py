@@ -590,3 +590,79 @@ class DailyQuizAnswer(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "day", name="uq_daily_quiz_user_day"),
     )
+
+
+class ChannelFeed(Base):
+    """قناة يملكها المالك: البوت ينشر فيها من مكتبته بجدول يحدده هو.
+
+    الصف نفسه هو الإعدادات كلها (نوع المحتوى، المعاد، عدد المنشورات)، فتبقى
+    بعد أي إعادة تشغيل ولا تحتاج ذاكرة في العملية.
+    """
+
+    __tablename__ = "channel_feeds"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    owner_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    # أنواع المحتوى المختارة: recitations / hadith / adhkar / tafsir / wird
+    content_types: Mapped[list] = mapped_column(JSON, default=list)
+    schedule_mode: Mapped[str] = mapped_column(String(16), default="interval")  # interval / daily
+    interval_hours: Mapped[int] = mapped_column(Integer, default=6)
+    daily_time: Mapped[str] = mapped_column(String(5), default="09:00")
+    posts_per_run: Mapped[int] = mapped_column(Integer, default=1)
+    timezone: Mapped[str] = mapped_column(String(64), default="Africa/Cairo")
+    last_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # آخر سبب فشل: لا نرسل للمالك إلا عندما يتغيّر النص، فلا إزعاج متكرر
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ChannelPost(Base):
+    """منشور نُشر فعلًا في القناة: يمنع تكرار نفس الحديث أو الذكر، ويكوّن سجلًا للمالك."""
+
+    __tablename__ = "channel_posts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    feed_id: Mapped[int] = mapped_column(
+        ForeignKey("channel_feeds.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), default="hadith")
+    ref: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(200), default="")
+    message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class GroupChatSettings(Base):
+    """إعدادات إدارة جروب واحد: الترحيب والكلمات الممنوعة."""
+
+    __tablename__ = "group_chat_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    owner_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    welcome_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    welcome_text: Mapped[str] = mapped_column(Text, default="")
+    banned_words: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class GroupSanction(Base):
+    """عقوبة نفّذها البوت في جروب: منها تُقرأ قوائم المكتومين والمحظورين."""
+
+    __tablename__ = "group_sanctions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    user_name: Mapped[str] = mapped_column(String(160), default="")
+    kind: Mapped[str] = mapped_column(String(16), default="mute")  # mute / ban / kick
+    until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    by_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

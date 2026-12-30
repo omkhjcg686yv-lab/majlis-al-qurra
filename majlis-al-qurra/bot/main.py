@@ -19,6 +19,7 @@ from bot.handlers import build_root_router
 from bot.middleware.app import AppMiddleware
 from bot.middleware.state_clear import ClearStateMiddleware
 from bot.scheduler.broadcasts import broadcast_loop
+from bot.scheduler.channels import channel_loop
 from bot.scheduler.inspirations import inspiration_loop
 from bot.scheduler.notifications import notification_loop
 from bot.services.hadith_bootstrap import ensure_hadith_library
@@ -176,6 +177,7 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     background_tasks.append(asyncio.create_task(notification_loop(bot, session_factory), name="notifications"))
     background_tasks.append(asyncio.create_task(inspiration_loop(bot, session_factory), name="inspirations"))
     background_tasks.append(asyncio.create_task(broadcast_loop(bot, session_factory), name="broadcasts"))
+    background_tasks.append(asyncio.create_task(channel_loop(bot, session_factory), name="channels"))
     # استقبال النتائج في وضع الاستقبال العادي فقط: في وضع الويب هوك المنفذ محجوز
     if not get_settings().webhook_enabled:
         port = int(os.getenv("PORT") or get_settings().webhook_port)

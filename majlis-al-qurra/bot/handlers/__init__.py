@@ -9,6 +9,7 @@ from bot.handlers import (
     community,
     extras,
     fallback,
+    group_admin,
     favorites,
     hadith,
     haram,
@@ -48,5 +49,6 @@ def build_root_router() -> Router:
     root.include_router(extras.router)
     root.include_router(assistant.router)
     root.include_router(build_admin_router())
+    root.include_router(group_admin.router)
     root.include_router(fallback.router)
     return root

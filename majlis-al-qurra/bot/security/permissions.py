@@ -33,11 +33,12 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "stats.view", "users.view", "users.manage", "users.message",
         "content.view", "content.manage", "notifications.send",
         "ai.manage", "admins.view", "revenue.view", "system.view",
+        "channels.manage",
     },
     Role.SUPER_ADMIN: {
         "stats.view", "users.view", "users.manage", "users.message",
         "content.view", "content.manage", "notifications.send",
-        "admins.view", "system.view",
+        "admins.view", "system.view", "channels.manage",
     },
     Role.CONTENT_ADMIN: {"content.view", "content.manage", "stats.view"},
     Role.GROUPS_ADMIN: {"groups.view", "groups.manage", "users.view"},

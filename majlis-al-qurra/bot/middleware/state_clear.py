@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, TelegramObject
 
 ADMIN_ROOT_CALLBACKS = {
     "adm:home", "adm:stats", "adm:users", "adm:notify", "adm:ai",
-    "adm:admins", "adm:revenue", "adm:system", "adm:content",
+    "adm:admins", "adm:revenue", "adm:system", "adm:content", "adm:channels",
 }
 
 
