@@ -74,16 +74,16 @@ async def _no_sleep(*_a, **_k):
     return None
 
 
-def test_token_is_random_per_process_and_never_hardcoded(monkeypatch):
+def test_token_is_generated_once_and_stays_the_same(tmp_path, monkeypatch):
     monkeypatch.delenv("EXAM_RESULTS_TOKEN", raising=False)
     import bot.web.store as store
+    monkeypatch.setattr(store, "data_dir", lambda: tmp_path)
     store._TOKEN = None
     first = get_token()
     assert len(first) >= 32
     assert first == get_token()          # ثابت داخل التشغيل الواحد
     store._TOKEN = None
-    second = get_token()
-    assert second != first               # سرّ جديد لكل إقلاع
+    assert get_token() == first          # نفسه بعد إعادة التشغيل: محفوظ على القرص
     source = open("bot/web/store.py", encoding="utf-8").read()
     assert "DEFAULT_READ_TOKEN" not in source
     # لا ثابت طويل يشبه السرّ في الملف

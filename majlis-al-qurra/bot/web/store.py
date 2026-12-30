@@ -42,20 +42,42 @@ def data_dir() -> Path:
 
 
 _TOKEN: str | None = None
+TOKEN_FILE = "exam_results_token.txt"
+
+
+def token_path() -> Path:
+    return data_dir() / TOKEN_FILE
 
 
 def get_token() -> str:
-    """سر قراءة النتائج: من البيئة إن وُجد، وإلا سرّ عشوائي في الذاكرة لكل إقلاع.
+    """سر قراءة النتائج: من البيئة إن وُجد، وإلا سرّ محفوظ على القرص يبقى ثابتًا.
 
-    لا يُكتب على القرص ولا في السجل ولا يُعلَن على المرحّل؛ يصل للمالك في رسالة
-    واحدة عند الإقلاع، ويتغيّر مع كل إعادة تشغيل.
+    يُولَّد مرة واحدة فقط ويُكتب في ملف داخل مجلد البيانات بصلاحية ٦٠٠، فيبقى
+    نفسه بعد إعادة التشغيل. لا يُسجَّل في اللوج ولا يُعلَن على المرحّل؛ يصل
+    للمالك في رسالة عند الإقلاع.
     """
     global _TOKEN
     env = (os.getenv("EXAM_RESULTS_TOKEN") or "").strip()
     if env:
         return env
-    if _TOKEN is None:
-        _TOKEN = secrets.token_urlsafe(32)
+    if _TOKEN:
+        return _TOKEN
+    path = token_path()
+    try:
+        saved = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        saved = ""
+    if saved:
+        _TOKEN = saved
+        return _TOKEN
+    _TOKEN = secrets.token_urlsafe(32)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_TOKEN, encoding="utf-8")
+        os.chmod(path, 0o600)
+        logger.info("exam results token generated and stored at %s", path)
+    except OSError as exc:
+        logger.warning("could not store the exam results token (%s); it will change on restart", exc)
     return _TOKEN
 
 

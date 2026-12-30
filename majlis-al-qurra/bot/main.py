@@ -112,10 +112,17 @@ async def _announce_endpoint(bot: Bot, settings, base: str, token: str = "") -> 
             f"<code>{base}/api/exam-results?since=0</code>\n"
             f"<code>{token}</code>"
         )
-    try:
-        await bot.send_message(settings.owner_id, text)
-    except Exception:  # noqa: BLE001
-        logger.warning("could not report the exam endpoint url")
+    for attempt in range(1, 4):
+        try:
+            await bot.send_message(settings.owner_id, text)
+            logger.info("exam endpoint details sent to owner (attempt %s)", attempt)
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not report the exam endpoint url (attempt %s): %s", attempt, exc)
+            await asyncio.sleep(3 * attempt)
+    logger.error(
+        "exam endpoint details never reached the owner; check OWNER_ID and that the owner started the bot"
+    )
 
 
 async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
