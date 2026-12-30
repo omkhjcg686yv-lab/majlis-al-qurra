@@ -56,9 +56,14 @@ def create_dispatcher() -> Dispatcher:
 _tunnel_watch_task: asyncio.Task | None = None
 
 
+def _host_domain() -> str:
+    """دومين المستضيف العام إن مُنح للخدمة (ثابت، ولا يحتاج نفقًا)."""
+    return (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+
+
 async def _public_base_url(port: int) -> str | None:
     """دومين المستضيف إن وُجد، وإلا نفق مؤقت من داخل الخدمة."""
-    domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    domain = _host_domain()
     if domain:
         return f"https://{domain}"
     return await tunnel.start_public_tunnel(port)
@@ -77,9 +82,13 @@ async def start_exam_endpoint(bot: Bot, settings, port: int) -> None:
     if not base:
         logger.error("exam endpoint has no public url; results are stored on disk only")
         return
-    logger.info("exam endpoint public base: %s", base)
-    await relay.announce(base, tunnel.via() or "host")
-    await _announce_endpoint(bot, settings, base, token)
+    # النفق قد يعلن رابطًا قبل أن يصبح قابلًا للوصول، فلا نعلن رابطًا ميتًا أبدًا
+    if await tunnel.wait_reachable(base):
+        logger.info("exam endpoint public base: %s", base)
+        await relay.announce(base, tunnel.via() or "host")
+        await _announce_endpoint(bot, settings, base, token)
+    else:
+        logger.error("exam endpoint not reachable at %s; not announcing it", base)
     global _tunnel_watch_task
     if _tunnel_watch_task is None or _tunnel_watch_task.done():
         _tunnel_watch_task = asyncio.create_task(
@@ -110,16 +119,32 @@ async def _announce_endpoint(bot: Bot, settings, base: str, token: str = "") -> 
 
 
 async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
-    """النفق المؤقت قد يسقط: نعيد تشغيله ونبلّغ بالرابط الجديد."""
+    """النفق المؤقت قد يسقط أو يظل غير قابل للوصول: نعيد تشغيله ونبلّغ بالرابط الجديد."""
     while True:
         await asyncio.sleep(45)
-        if tunnel.is_alive():
+        domain = _host_domain()
+        if domain:
+            # دومين المستضيف ثابت: نتحقق من الوصول فقط، ولا نبدأ نفقًا أبدًا
             continue
-        logger.warning("public tunnel stopped; starting a new one")
+        base = tunnel.public_url() or ""
+        alive = tunnel.is_alive()
+        healthy = alive and await tunnel.is_reachable(base)
+        if healthy:
+            continue
+        logger.warning(
+            "public tunnel unusable (alive=%s, reachable=%s); starting a new one",
+            alive,
+            healthy,
+        )
+        await tunnel.stop_tunnel()
         base = await tunnel.start_public_tunnel(port)
-        if base:
-            await relay.announce(base, tunnel.via() or "host")
-            await _announce_endpoint(bot, settings, base, exam_results.get_token())
+        if not base:
+            continue
+        if not await tunnel.wait_reachable(base):
+            logger.error("new tunnel %s is still unreachable; will retry", base)
+            continue
+        await relay.announce(base, tunnel.via() or "host")
+        await _announce_endpoint(bot, settings, base, exam_results.get_token())
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:

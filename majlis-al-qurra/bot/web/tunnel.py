@@ -159,6 +159,38 @@ async def start_public_tunnel(port: int, timeout: float = 45.0) -> str | None:
     return None
 
 
+async def is_reachable(url: str, timeout: float = 8.0) -> bool:
+    """هل الخدمة العامة ترد فعلًا على /health؟ النفق قد يُعلن رابطًا قبل أن يعمل."""
+    if not url:
+        return False
+    base = url.rstrip("/")
+    if base.endswith("/api/exam-result"):
+        base = base[: -len("/api/exam-result")]
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            response = await client.get(f"{base}/health")
+    except Exception:  # noqa: BLE001
+        return False
+    if getattr(response, "status_code", 0) != 200:
+        return False
+    try:
+        return response.json().get("ok") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def wait_reachable(url: str, timeout: float = 90.0, interval: float = 5.0) -> bool:
+    """ينتظر حتى يصبح الرابط شغالًا فعلًا، فلا يُعلَن رابط ميت."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        if await is_reachable(url):
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(interval)
+
+
 def via() -> str:
     return _via
 
