@@ -1,7 +1,7 @@
 """معالجات عامة: الأزرار غير المعروفة والنصوص غير المفهومة."""
 from __future__ import annotations
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -13,7 +13,7 @@ async def unknown_callback(callback: CallbackQuery) -> None:
     await callback.answer("هذا الإجراء غير متاح حاليًا أو انتهت صلاحيته.", show_alert=False)
 
 
-@router.message()
+@router.message(F.chat.type == "private")
 async def unknown_message(message: Message) -> None:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🏠 الرئيسية", callback_data="menu:main"))

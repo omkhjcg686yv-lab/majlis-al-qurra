@@ -7,6 +7,7 @@ from bot.handlers import (
     adhkar,
     assistant,
     community,
+    exams,
     extras,
     fallback,
     group_admin,
@@ -47,6 +48,8 @@ def build_root_router() -> Router:
     root.include_router(community.router)
     root.include_router(favorites.router)
     root.include_router(extras.router)
+    # الامتحانات قبل المساعد: طلب الامتحان يُنفَّذ بلا ذكاء اصطناعي
+    root.include_router(exams.router)
     root.include_router(assistant.router)
     root.include_router(build_admin_router())
     root.include_router(group_admin.router)

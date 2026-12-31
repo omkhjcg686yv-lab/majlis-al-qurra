@@ -1113,6 +1113,41 @@ async def send_dhikr(
     return {"ok": True, "category": cat.title, "message": f"أُرسل ذكر من {cat.title}."}
 
 
+async def send_exam(message, session, db_user, args: dict | None = None) -> dict:
+    """أداة المساعد الذكي: تسليم امتحان من المكتبة بنفس قواعد منع التكرار."""
+    from bot.services import exam_library
+
+    args = args if isinstance(args, dict) else {}
+    intent = exam_library.intent_from_args(
+        args.get("subject"), args.get("scope"), args.get("difficulty")
+    )
+    if intent is None:
+        return {"ok": False, "message": "مش عارف المادة. اسأل الطالب عن المادة المطلوبة."}
+    result = await exam_library.handle_request(
+        session, db_user.id, intent.raw, subject=intent.subject,
+        difficulty=intent.difficulty, scope=intent.scope, ordinal=intent.ordinal,
+    )
+    if result is None:
+        return {"ok": False, "message": "تعذّر فهم طلب الامتحان."}
+    action = result.get("action")
+    if action == "sent":
+        exam = result["exam"]
+        await message.reply(exam_library.format_exam(exam), allow_sending_without_reply=True)
+        return {"ok": True, "message": f"أرسلت للطالب امتحان {exam_library.subject_name(exam.subject)}."}
+    if action == "already":
+        text = exam_library.already_message(result["intent"].subject)
+        await message.reply(text, allow_sending_without_reply=True)
+        return {"ok": True, "message": "الطالب استلم امتحان هذه المادة من قبل، فأُبلغ بذلك."}
+    intent_out = result.get("intent")
+    text = (
+        exam_library.unavailable_message(intent_out)
+        if intent_out is not None
+        else "الامتحان المطلوب غير متوفر حاليًا."
+    )
+    await message.reply(text, allow_sending_without_reply=True)
+    return {"ok": True, "message": "الامتحان المطلوب غير متوفر، وسُجّل الطلب."}
+
+
 AI_TOOLS = [
     {
         "type": "function",
@@ -1186,8 +1221,35 @@ AI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_exam",
+            "description": (
+                "يرسل للطالب امتحانًا من مكتبة الامتحانات حسب المادة والنطاق والمستوى. "
+                "استخدمها فورًا إذا طلب المستخدم امتحانًا أو اختبارًا في مادة دراسية."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subject": {
+                        "type": "string",
+                        "description": "المادة: عربي، انجليزي، رياضيات، تاريخ، فيزياء، كيمياء، أحياء، علوم.",
+                    },
+                    "scope": {
+                        "type": "string",
+                        "description": "النطاق: درس أو فصل أو وحدة أو ترم أو منهج كامل (اتركه فارغًا إن لم يحدد).",
+                    },
+                    "difficulty": {
+                        "type": "string",
+                        "description": "المستوى: سهل أو متوسط أو صعب (اتركه فارغًا إن لم يحدد).",
+                    },
+                },
+                "required": ["subject"],
+            },
+        },
+    },
 ]
-
 
 async def execute_action(
     name: str,
@@ -1213,6 +1275,8 @@ async def execute_action(
             )
         if name == "send_dhikr":
             return await send_dhikr(message, session, db_user, args.get("category"))
+        if name == "send_exam":
+            return await send_exam(message, session, db_user, args)
         return {"ok": False, "message": f"إجراء غير معروف: {name}"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": f"تعذّر تنفيذ الإجراء: {exc}"}

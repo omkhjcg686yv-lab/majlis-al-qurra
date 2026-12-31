@@ -666,3 +666,65 @@ class GroupSanction(Base):
     reason: Mapped[str] = mapped_column(String(200), default="")
     by_id: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class Exam(Base):
+    """امتحان واحد في مكتبة الامتحانات الذكية، ببياناته الكاملة."""
+
+    __tablename__ = "exams"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    slug: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    subject: Mapped[str] = mapped_column(String(30), index=True)  # arabic / english / math / ...
+    title: Mapped[str] = mapped_column(String(200))
+    url: Mapped[str] = mapped_column(String(500))
+    scope: Mapped[str] = mapped_column(String(20), default="full")  # lesson / chapter / unit / term / full
+    scope_label: Mapped[str] = mapped_column(String(160), default="")
+    term: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    unit: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    lesson: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    difficulty: Mapped[str] = mapped_column(String(10), default="medium")  # easy / medium / hard
+    questions: Mapped[int] = mapped_column(Integer, default=0)
+    question_type: Mapped[str] = mapped_column(String(40), default="اختيار من متعدد")
+    marks: Mapped[int] = mapped_column(Integer, default=0)
+    minutes: Mapped[int] = mapped_column(Integer, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=100)
+    note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (Index("ix_exams_subject_active", "subject", "is_active"),)
+
+
+class ExamClaim(Base):
+    """استلام طالب لامتحان مادة: القيد الفريد هو منع التكرار لكل User ID."""
+
+    __tablename__ = "exam_claims"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)  # رقم تيليجرام لا الاسم
+    subject: Mapped[str] = mapped_column(String(30), index=True)
+    exam_id: Mapped[int] = mapped_column(ForeignKey("exams.id", ondelete="CASCADE"))
+    scope: Mapped[str] = mapped_column(String(20), default="")
+    scope_label: Mapped[str] = mapped_column(String(160), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+    __table_args__ = (UniqueConstraint("user_id", "subject", name="uq_exam_claim_user_subject"),)
+
+
+class ExamRequest(Base):
+    """طلب امتحان غير متوفر، ليضيفه المالك لاحقًا."""
+
+    __tablename__ = "exam_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    text: Mapped[str] = mapped_column(String(500), default="")
+    subject: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    scope: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    scope_label: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    difficulty: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="open")  # open / done
+    reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+

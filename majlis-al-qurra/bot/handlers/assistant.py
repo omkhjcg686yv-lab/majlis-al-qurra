@@ -43,6 +43,8 @@ def _intro_text() -> str:
         "⚡ وأستطيع التنفيذ أيضًا: قل لي مثلًا «هات سورة النساء بصوت الحصري» "
         "أو «أرسل لي آية الكرسي مع تفسيرها» أو «ابحث لي عن حديث عن الصلاة» "
         "أو «أرسل ذكرًا من أذكار الصباح» وسأنفذها فورًا.\n\n"
+        "🎓 وللطلاب: اكتب «عايز امتحان فيزياء على الفصل الأول» وهيبعتلك البوت امتحانًا "
+        "مناسبًا من مكتبة الامتحانات — امتحان واحد لكل مادة.\n\n"
         "اكتب سؤالك أو طلبك الآن — أو أرسل أي رسالة مباشرة إلى البوت، "
         "ويُفضَّل بدء محادثة جديدة لكل موضوع."
     )
@@ -165,7 +167,7 @@ async def _handle_ai_turn(message: Message, session: AsyncSession, db_user, text
         await message.answer(html.escape(part), reply_markup=markup)
 
 
-@router.message(AIStates.chat, F.text)
+@router.message(AIStates.chat, F.text, F.chat.type == "private")
 async def assistant_chat(message: Message, session: AsyncSession, db_user, state: FSMContext) -> None:
     text = (message.text or "").strip()
     if not text:
@@ -173,7 +175,7 @@ async def assistant_chat(message: Message, session: AsyncSession, db_user, state
     await _handle_ai_turn(message, session, db_user, text)
 
 
-@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"), F.chat.type == "private")
 async def assistant_any_text(message: Message, session: AsyncSession, db_user) -> None:
     """أي رسالة نصية حرة في البوت تُوجَّه إلى المساعد الذكي."""
     text = (message.text or "").strip()

@@ -170,6 +170,13 @@ async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
     async with session_factory() as session:
         counts = await seed_all(session)
     logger.info("Seed completed: %s", counts)
+    from bot.services import exam_library
+
+    async with session_factory() as session:
+        added = await exam_library.seed_exams(session)
+        await session.commit()
+    if added:
+        logger.info("exam library: %s exam(s) seeded", added)
     from bot.services import ads_service
 
     await ads_service.ensure_default(session)
