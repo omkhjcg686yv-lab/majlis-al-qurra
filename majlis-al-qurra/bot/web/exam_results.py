@@ -199,6 +199,27 @@ def build_app(
     app.router.add_route("OPTIONS", "/api/exam-result", submit)
     app.router.add_post("/api/exam-result", submit)
     app.router.add_get("/api/exam-results", read_results)
+
+    async def download_backup(request: web.Request) -> web.StreamResponse:
+        """حزمة كاملة (قاعدة البيانات + النتايج) لمن يحمل سرّ القراءة نفسه."""
+        if not _bearer_ok(request, read_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        from bot.services.db_backup import create_archive
+
+        try:
+            path = await create_archive()
+        except Exception:  # noqa: BLE001
+            logger.exception("backup archive could not be built")
+            return web.json_response({"ok": False, "error": "unavailable"}, status=503)
+        return web.FileResponse(
+            path,
+            headers={
+                "Content-Disposition": f'attachment; filename="{path.name}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    app.router.add_get("/api/backup", download_backup)
     return app
 
 

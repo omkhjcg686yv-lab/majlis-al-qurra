@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +22,7 @@ from bot.keyboards.admin import admin_home
 from bot.security.audit import log_admin_action
 from bot.security.permissions import ROLE_TITLES
 from bot.services import stats_service
-from bot.services.db_backup import create_backup
+from bot.services.db_backup import create_archive, create_backup
 
 router = Router(name="admin_panel")
 
@@ -299,10 +299,23 @@ async def admin_system_ping(callback: CallbackQuery, session: AsyncSession) -> N
 async def admin_system_backup(callback: CallbackQuery, session: AsyncSession) -> None:
     if not await guard(callback, session, "system.view"):
         return
+    settings = get_settings()
+    if settings.owner_id and callback.from_user.id != settings.owner_id:
+        await callback.answer("النسخة الكاملة متاحة للمالك فقط.", show_alert=True)
+        return
     try:
-        path = await create_backup(session)
+        path = await create_archive(session)
         await log_admin_action(session, callback.from_user.id, "db_backup", details={"path": path})
-        await callback.answer(f"✅ تم إنشاء نسخة احتياطية: {os.path.basename(path)}", show_alert=True)
+        size_kb = max(1, os.path.getsize(path) // 1024)
+        await callback.message.answer_document(
+            FSInputFile(path, filename=os.path.basename(path)),
+            caption=(
+                "💾 <b>نسخة بيانات البوت</b>\n"
+                f"{os.path.basename(path)} — {size_kb} كيلوبايت\n"
+                "قاعدة البيانات + نتايج الامتحانات."
+            ),
+        )
+        await callback.answer("✅ تم إنشاء النسخة وإرسالها هنا.", show_alert=True)
     except Exception as exc:
         await callback.answer(f"⚠️ تعذّر إنشاء النسخة: {exc}", show_alert=True)
 
