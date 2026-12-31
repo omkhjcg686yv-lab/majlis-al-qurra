@@ -133,6 +133,35 @@ class ResultStore:
                 logger.exception("could not persist an exam result row")
             return row
 
+    def _identity(self, row: dict) -> tuple:
+        """مفتاح التكرار: نفس الطالب ونفس الامتحان ونفس الدرجة."""
+        return (
+            str(row.get("name", "")).strip(),
+            str(row.get("phone", "")).strip(),
+            str(row.get("exam", "")).strip(),
+            row.get("score"),
+            row.get("total"),
+        )
+
+    async def import_rows(self, rows: list[dict], submitted_at: str) -> tuple[int, int]:
+        """يرجّع صفوفًا محفوظة خارج الحاوية بعد deploy، بلا تكرار.
+
+        يعيد (عدد المضاف، عدد المتخطى). التكرار يُقاس بالمفتاح لا بالمعرّف،
+        لأن المعرّفات تبدأ من جديد في حاوية جديدة.
+        """
+        async with self._lock:
+            seen = {self._identity(row) for row in self._rows}
+        imported = skipped = 0
+        for row in rows:
+            key = self._identity(row)
+            if key in seen:
+                skipped += 1
+                continue
+            await self.add(row, submitted_at)
+            seen.add(key)
+            imported += 1
+        return imported, skipped
+
     def rows_since(self, cursor_id: int, limit: int) -> list[dict]:
         out: list[dict] = []
         for row in self._rows:

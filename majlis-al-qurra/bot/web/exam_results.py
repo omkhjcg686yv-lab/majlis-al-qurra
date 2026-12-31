@@ -23,6 +23,8 @@ from bot.web.store import ResultStore, get_token
 logger = logging.getLogger(__name__)
 
 MAX_BODY = 4096
+IMPORT_MAX_BODY = 1024 * 1024
+MAX_IMPORT_ROWS = 2000
 PHONE_RE = re.compile(r"^\+?[0-9]{8,15}$")
 EXAM_RE = re.compile(r"^[A-Za-z0-9_\-\u0600-\u06FF]{1,40}$")
 NAME_MAX = 60
@@ -127,7 +129,7 @@ def build_app(
     store: ResultStore | None = None,
     token: str | None = None,
 ) -> web.Application:
-    app = web.Application(client_max_size=MAX_BODY)
+    app = web.Application(client_max_size=IMPORT_MAX_BODY)
     phone_limiter = RateLimiter(*PHONE_LIMIT)
     ip_limiter = RateLimiter(*IP_LIMIT)
     results = store if store is not None else ResultStore()
@@ -151,6 +153,8 @@ def build_app(
         return web.json_response({"ok": True})
 
     async def submit(request: web.Request) -> web.Response:
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({"ok": False, "error": "invalid"}, status=413)
         try:
             payload = await request.json()
         except Exception:  # noqa: BLE001
@@ -220,6 +224,29 @@ def build_app(
         )
 
     app.router.add_get("/api/backup", download_backup)
+
+    async def import_results(request: web.Request) -> web.Response:
+        """إرجاع نتايج محفوظة بعد deploy. نفس سرّ القراءة، وبلا تكرار."""
+        if not _bearer_ok(request, read_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "invalid"}, status=400)
+        rows = payload.get("rows") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list) or not rows or len(rows) > MAX_IMPORT_ROWS:
+            return web.json_response({"ok": False, "error": "invalid"}, status=400)
+        clean: list[dict] = []
+        for item in rows:
+            data, reason = validate(item)
+            if data is None:
+                return web.json_response({"ok": False, "error": "invalid", "reason": reason}, status=400)
+            clean.append(data)
+        imported, skipped = await results.import_rows(clean, _stamp(tz_name))
+        logger.info("exam results imported: %s added, %s skipped", imported, skipped)
+        return web.json_response({"ok": True, "imported": imported, "skipped": skipped})
+
+    app.router.add_post("/api/exam-results/import", import_results)
     return app
 
 
