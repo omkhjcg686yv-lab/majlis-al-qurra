@@ -380,10 +380,12 @@ def build_app(
     from bot.web.ai_assistant import add_ai_routes
     from bot.web.community import add_community_routes
     from bot.web.events import add_events_routes
+    from bot.web.push import add_push_routes
 
     add_ai_routes(app)
     add_events_routes(app, store=results)
     add_community_routes(app, admin_token=read_token)
+    add_push_routes(app, admin_token=read_token)
     return app
 
 
