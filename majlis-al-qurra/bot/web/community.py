@@ -72,6 +72,9 @@ REPORT_LIMIT = (5, 3600)
 MESSAGE_LIMIT = (1, 3)      # رسالة واحدة كل ٣ ثواني على الأقل
 REGISTER_LIMIT = (6, 600)
 IP_LIMIT = (150, 60)
+# قراءة الغرفة بتتكرر كل ثواني من نفس العنوان (وأحيانًا عشرات المستخدمين على
+# نفس عنوان الشبكة)، فلها سقف أوسع من باقي الطلبات اللي بيكتب فيها.
+CHAT_READ_LIMIT = (900, 60)
 
 DATA_URL_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$")
 
@@ -379,6 +382,7 @@ def build_community_app(
 
     register_limiter = RateLimiter(*REGISTER_LIMIT)
     ip_limiter = RateLimiter(*IP_LIMIT)
+    chat_read_limiter = RateLimiter(*CHAT_READ_LIMIT)
     post_limiter = RateLimiter(*POST_LIMIT)
     comment_limiter = RateLimiter(*COMMENT_LIMIT)
     like_limiter = RateLimiter(*LIKE_LIMIT)
@@ -1031,12 +1035,11 @@ def build_community_app(
     async def list_messages(request: web.Request) -> web.Response:
         """رسايل الغرفة: من غير after بترجّع آخر ٥٠، وبـafter بترجّع اللي بعده بس."""
         origin = request.headers.get("Origin")
-        blocked = _guard(request, origin)
-        if blocked is not None:
-            return blocked
         room = request.match_info.get("room", "")
         if room not in ROOM_IDS:
             return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        if not chat_read_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
         try:
             after = int(request.query.get("after", "0"))
         except (TypeError, ValueError):

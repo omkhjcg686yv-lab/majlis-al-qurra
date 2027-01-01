@@ -538,3 +538,20 @@ async def test_author_cannot_report_own_message(store):
             headers={**ORIGIN, **_auth(token)},
         )
         assert resp.status == 400
+
+
+async def test_chat_reads_survive_shared_ip_traffic(store):
+    """الغرفة بتتقرأ كل ثواني، وأحيانًا عشرات المستخدمين على نفس عنوان الشبكة.
+
+    لازم القراءة تعدّي فوق سقف الـ١٥٠/دقيقة العام (اللي لسه بيحكم الكتابة).
+    """
+    async with await _client(store) as client:
+        token = (await _register(client))["token"]
+        await _send(client, token, "رسالة واحدة")
+
+        codes = []
+        for _ in range(160):
+            resp = await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+            codes.append(resp.status)
+        assert set(codes) == {200}, codes[-5:]
+        assert community.CHAT_READ_LIMIT[0] > community.IP_LIMIT[0]
