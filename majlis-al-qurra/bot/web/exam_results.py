@@ -177,10 +177,11 @@ def build_app(
 
     @web.middleware
     async def cors(request: web.Request, handler):
-        # /api/ai له CORS خاص به (نطاق المنصة وحده) فلا نضيف له «*» هنا
+        # /api/ai و /api/community لهم CORS خاص بهم (نطاق المنصة وحده) فلا نضيف لهم «*» هنا
         from bot.web.ai_assistant import AI_PATH
+        from bot.web.community import COMMUNITY_PREFIX
 
-        if request.path == AI_PATH:
+        if request.path == AI_PATH or request.path.startswith(COMMUNITY_PREFIX):
             try:
                 return await handler(request)
             except web.HTTPException as exc:
@@ -345,10 +346,12 @@ def build_app(
     app.router.add_post("/api/restore", stage_restore)
 
     from bot.web.ai_assistant import add_ai_routes
+    from bot.web.community import add_community_routes
     from bot.web.events import add_events_routes
 
     add_ai_routes(app)
     add_events_routes(app, store=results)
+    add_community_routes(app, admin_token=read_token)
     return app
 
 
