@@ -147,6 +147,20 @@ def _bearer_ok(request: web.Request, token: str) -> bool:
     return secrets.compare_digest(supplied, token)
 
 
+async def _archive_body(request: web.Request) -> bytes:
+    """جسم الحزمة: zip خام، أو multipart بأول ملف فيه. غير كده يُرفض بوضوح."""
+    ctype = (request.headers.get("Content-Type") or "").lower()
+    if ctype.startswith("multipart/"):
+        reader = await request.multipart()
+        while True:
+            part = await reader.next()
+            if part is None:
+                return b""
+            if part.filename:
+                return await part.read()
+    return await request.read()
+
+
 def build_app(
     bot,
     owner_id: int,
@@ -154,7 +168,8 @@ def build_app(
     store: ResultStore | None = None,
     token: str | None = None,
 ) -> web.Application:
-    app = web.Application(client_max_size=IMPORT_MAX_BODY)
+    # سقف الطلب يكفي حزمة استرجاع كاملة (قاعدة ٦٠ ميجا داخل zip صغير)
+    app = web.Application(client_max_size=32 * 1024 * 1024)
     phone_limiter = RateLimiter(*PHONE_LIMIT)
     ip_limiter = RateLimiter(*IP_LIMIT)
     results = store if store is not None else ResultStore()
@@ -306,9 +321,15 @@ def build_app(
         if request.content_length and request.content_length > restore.MAX_ARCHIVE_BYTES:
             return web.json_response({"ok": False, "error": "too_large"}, status=413)
         try:
-            body = await request.read()
+            body = await _archive_body(request)
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response({"ok": False, "error": "too_large"}, status=413)
         except Exception:  # noqa: BLE001
             return web.json_response({"ok": False, "error": "invalid"}, status=400)
+        if not body:
+            return web.json_response(
+                {"ok": False, "error": "invalid", "reason": "empty body"}, status=400
+            )
         force = request.query.get("force") in {"1", "true", "yes"}
         try:
             summary = restore.stage(body, force=force)
