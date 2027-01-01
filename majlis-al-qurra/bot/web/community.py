@@ -41,6 +41,12 @@ BOARDS: tuple[dict, ...] = (
 )
 BOARD_IDS = tuple(b["id"] for b in BOARDS)
 
+# غرف المحادثة الحيّة: الرسايل بتتسحب بالـpolling كل شوية، مش WebSocket
+ROOMS: tuple[dict, ...] = (
+    {"id": "general", "title": "الغرفة العامة", "note": "اتكلم مع اللي فاتح المنصة دلوقتي"},
+)
+ROOM_IDS = tuple(r["id"] for r in ROOMS)
+
 NAME_MIN = 2
 NAME_MAX = 24
 POST_MAX = 600
@@ -48,6 +54,9 @@ COMMENT_MAX = 300
 REASON_MAX = 200
 PAGE_DEFAULT = 20
 PAGE_MAX = 50
+MESSAGE_MAX = 400
+CHAT_PAGE_DEFAULT = 50
+CHAT_PAGE_MAX = 100
 
 MAX_BODY = 256 * 1024
 AVATAR_MAX_BYTES = 40 * 1024
@@ -60,6 +69,7 @@ POST_LIMIT = (3, 60)
 COMMENT_LIMIT = (8, 60)
 LIKE_LIMIT = (40, 60)
 REPORT_LIMIT = (5, 3600)
+MESSAGE_LIMIT = (1, 3)      # رسالة واحدة كل ٣ ثواني على الأقل
 REGISTER_LIMIT = (6, 600)
 IP_LIMIT = (150, 60)
 
@@ -109,6 +119,23 @@ CREATE TABLE IF NOT EXISTS reports (
     reason     TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     PRIMARY KEY (post_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    room       TEXT NOT NULL,
+    user_id    INTEGER NOT NULL,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'visible',
+    reports    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS messages_room ON messages (room, id);
+CREATE TABLE IF NOT EXISTS message_reports (
+    message_id INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id)
 );
 """
 
@@ -296,6 +323,24 @@ def _post_dict(row: sqlite3.Row, viewer_id: int, liked: bool = False) -> dict:
     }
 
 
+MESSAGE_COLUMNS = """
+    m.id, m.room, m.text, m.created_at, m.status, m.user_id, m.reports,
+    u.name, u.avatar_v, (u.avatar IS NOT NULL) AS has_avatar
+"""
+
+
+def _message_dict(row: sqlite3.Row, viewer_id: int) -> dict:
+    return {
+        "id": row["id"],
+        "room": row["room"],
+        "text": row["text"],
+        "created_at": row["created_at"],
+        "author": _author(row),
+        "mine": row["user_id"] == viewer_id,
+        "hidden": row["status"] != "visible",
+    }
+
+
 def _lookup_user(conn: sqlite3.Connection, token: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT id, name, avatar_v, (avatar IS NOT NULL) AS has_avatar FROM users WHERE token_hash = ?",
@@ -338,6 +383,7 @@ def build_community_app(
     comment_limiter = RateLimiter(*COMMENT_LIMIT)
     like_limiter = RateLimiter(*LIKE_LIMIT)
     report_limiter = RateLimiter(*REPORT_LIMIT)
+    message_limiter = RateLimiter(*MESSAGE_LIMIT)
 
     async def _body(request: web.Request, origin: str | None):
         """جسم JSON أو (None، رد جاهز)."""
@@ -860,11 +906,18 @@ def build_community_app(
                 " WHERE p.status = 'hidden' ORDER BY p.reports DESC, p.id DESC LIMIT 100"
             ).fetchall()
         )
+        hidden_msgs = await db.run(
+            lambda conn: conn.execute(
+                f"SELECT {MESSAGE_COLUMNS} FROM messages m JOIN users u ON u.id = m.user_id"
+                " WHERE m.status = 'hidden' ORDER BY m.reports DESC, m.id DESC LIMIT 100"
+            ).fetchall()
+        )
         return _json(
             {
                 "ok": True,
                 "posts": [
                     {
+                        "kind": "post",
                         "id": row["id"],
                         "board": row["board"],
                         "text": row["text"],
@@ -875,6 +928,18 @@ def build_community_app(
                         "likes": row["likes"],
                     }
                     for row in rows
+                ],
+                "messages": [
+                    {
+                        "kind": "message",
+                        "id": row["id"],
+                        "room": row["room"],
+                        "text": row["text"],
+                        "created_at": row["created_at"],
+                        "author": _author(row),
+                        "reports": row["reports"],
+                    }
+                    for row in hidden_msgs
                 ],
             },
             200,
@@ -888,28 +953,219 @@ def build_community_app(
         payload, error = await _body(request, origin)
         if error is not None:
             return error
+        kind = str(payload.get("kind") or "post").strip().lower()
+        if kind not in {"post", "message"}:
+            return _json({"ok": False, "error": "invalid"}, 400, origin)
+        if kind == "message":
+            raw_id = payload.get("message_id", payload.get("id"))
+        else:
+            raw_id = payload.get("post_id", payload.get("id"))
         try:
-            post_id = int(payload.get("post_id"))
+            item_id = int(raw_id)
         except (TypeError, ValueError):
             return _json({"ok": False, "error": "invalid"}, 400, origin)
         action = str(payload.get("action") or "").strip().lower()
         if action not in {"keep", "remove"}:
             return _json({"ok": False, "error": "invalid"}, 400, origin)
         status = "visible" if action == "keep" else "removed"
+        table = "messages" if kind == "message" else "posts"
 
         def work(conn: sqlite3.Connection) -> bool:
             cur = conn.execute(
-                "UPDATE posts SET status = ?, reports = CASE WHEN ? = 'visible' THEN 0 ELSE reports END"
-                " WHERE id = ?",
-                (status, status, post_id),
+                f"UPDATE {table} SET status = ?,"
+                " reports = CASE WHEN ? = 'visible' THEN 0 ELSE reports END WHERE id = ?",
+                (status, status, item_id),
             )
             return cur.rowcount > 0
 
         done = await db.run(work)
         if not done:
             return _json({"ok": False, "error": "not_found"}, 404, origin)
-        logger.info("community review post=%s action=%s", post_id, action)
-        return _json({"ok": True, "status": status}, 200, origin)
+        logger.info("community review %s=%s action=%s", kind, item_id, action)
+        return _json({"ok": True, "kind": kind, "status": status}, 200, origin)
+
+    # ── غرف المحادثة ─────────────────────────────────────────────────
+
+    async def list_rooms(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+
+        def work(conn: sqlite3.Connection):
+            counts = {
+                row["room"]: row["total"]
+                for row in conn.execute(
+                    "SELECT room, COUNT(*) AS total FROM messages WHERE status = 'visible'"
+                    " GROUP BY room"
+                ).fetchall()
+            }
+            lasts = {
+                row["room"]: {
+                    "text": row["text"][:90],
+                    "created_at": row["created_at"],
+                    "name": row["name"],
+                }
+                for row in conn.execute(
+                    "SELECT m.room, m.text, m.created_at, u.name FROM messages m"
+                    " JOIN users u ON u.id = m.user_id"
+                    " WHERE m.status = 'visible' AND m.id = ("
+                    "   SELECT MAX(id) FROM messages WHERE room = m.room AND status = 'visible')"
+                ).fetchall()
+            }
+            return counts, lasts
+
+        counts, lasts = await db.run(work)
+        rooms = [
+            {
+                "id": room["id"],
+                "title": room["title"],
+                "note": room["note"],
+                "messages": int(counts.get(room["id"], 0)),
+                "last": lasts.get(room["id"]),
+            }
+            for room in ROOMS
+        ]
+        return _json({"ok": True, "rooms": rooms}, 200, origin)
+
+    async def list_messages(request: web.Request) -> web.Response:
+        """رسايل الغرفة: من غير after بترجّع آخر ٥٠، وبـafter بترجّع اللي بعده بس."""
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        room = request.match_info.get("room", "")
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        try:
+            after = int(request.query.get("after", "0"))
+        except (TypeError, ValueError):
+            after = 0
+        try:
+            limit = int(request.query.get("limit", CHAT_PAGE_DEFAULT))
+        except (TypeError, ValueError):
+            limit = CHAT_PAGE_DEFAULT
+        limit = max(1, min(limit, CHAT_PAGE_MAX))
+        after = max(0, after)
+        row, _token = await _me(request)
+        viewer_id = int(row["id"]) if row is not None else 0
+
+        def work(conn: sqlite3.Connection):
+            if after > 0:
+                return conn.execute(
+                    f"SELECT {MESSAGE_COLUMNS} FROM messages m JOIN users u ON u.id = m.user_id"
+                    " WHERE m.room = ? AND m.id > ? AND (m.status = 'visible' OR m.user_id = ?)"
+                    " ORDER BY m.id ASC LIMIT ?",
+                    (room, after, viewer_id, limit),
+                ).fetchall()
+            rows = conn.execute(
+                f"SELECT {MESSAGE_COLUMNS} FROM messages m JOIN users u ON u.id = m.user_id"
+                " WHERE m.room = ? AND (m.status = 'visible' OR m.user_id = ?)"
+                " ORDER BY m.id DESC LIMIT ?",
+                (room, viewer_id, limit),
+            ).fetchall()
+            return list(reversed(rows))
+
+        rows = await db.run(work)
+        messages = [_message_dict(r, viewer_id) for r in rows]
+        cursor = rows[-1]["id"] if rows else after
+        return _json(
+            {"ok": True, "room": room, "messages": messages, "cursor": cursor}, 200, origin
+        )
+
+    async def create_message(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        room = request.match_info.get("room", "")
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        row, _token = await _me(request)
+        if row is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        text = _multi_text(payload.get("text"), MESSAGE_MAX)
+        if not text:
+            return _json({"ok": False, "error": "empty"}, 400, origin)
+        if not message_limiter.allow(f"u{row['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        stamp = _stamp()
+
+        def work(conn: sqlite3.Connection):
+            cur = conn.execute(
+                "INSERT INTO messages (room, user_id, text, created_at, status)"
+                " VALUES (?, ?, ?, ?, 'visible')",
+                (room, row["id"], text, stamp),
+            )
+            return conn.execute(
+                f"SELECT {MESSAGE_COLUMNS} FROM messages m JOIN users u ON u.id = m.user_id"
+                " WHERE m.id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+
+        fresh = await db.run(work)
+        return _json(
+            {"ok": True, "message": _message_dict(fresh, int(row["id"]))}, 201, origin
+        )
+
+    async def report_message(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        row, _token = await _me(request)
+        if row is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        try:
+            message_id = int(request.match_info.get("message_id", "0"))
+        except (TypeError, ValueError):
+            message_id = 0
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        reason = _text(payload.get("reason"), REASON_MAX)
+        if not report_limiter.allow(f"u{row['id']}"):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+
+        def work(conn: sqlite3.Connection):
+            msg = conn.execute(
+                "SELECT id, user_id, status FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            if msg is None:
+                return None
+            if msg["user_id"] == row["id"]:
+                return "own"
+            existing = conn.execute(
+                "SELECT 1 FROM message_reports WHERE message_id = ? AND user_id = ?",
+                (message_id, row["id"]),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO message_reports (message_id, user_id, reason, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (message_id, row["id"], reason, _stamp()),
+                )
+            total = conn.execute(
+                "SELECT COUNT(*) AS n FROM message_reports WHERE message_id = ?", (message_id,)
+            ).fetchone()["n"]
+            hidden = msg["status"] == "hidden"
+            if total >= HIDE_AFTER_REPORTS and msg["status"] == "visible":
+                conn.execute("UPDATE messages SET status = 'hidden' WHERE id = ?", (message_id,))
+                hidden = True
+            conn.execute("UPDATE messages SET reports = ? WHERE id = ?", (int(total), message_id))
+            return hidden, int(total)
+
+        result = await db.run(work)
+        if result is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        if result == "own":
+            return _json({"ok": False, "error": "own_post"}, 400, origin)
+        hidden, total = result
+        logger.info("community report message=%s total=%s hidden=%s", message_id, total, hidden)
+        return _json({"ok": True, "hidden": hidden, "reports": total}, 200, origin)
 
     async def preflight(request: web.Request) -> web.Response:
         return _json({}, 204, request.headers.get("Origin"))
@@ -927,6 +1183,10 @@ def build_community_app(
         ("POST", "/posts/{post_id}/report", report_post),
         ("GET", "/posts/{post_id}/image", post_image),
         ("GET", "/users/{user_id}/avatar", avatar),
+        ("GET", "/rooms", list_rooms),
+        ("GET", "/rooms/{room}/messages", list_messages),
+        ("POST", "/rooms/{room}/messages", create_message),
+        ("POST", "/messages/{message_id}/report", report_message),
         ("GET", "/review", review_list),
         ("POST", "/review", review_action),
     ]

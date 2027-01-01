@@ -372,3 +372,169 @@ async def test_owner_review_keeps_or_removes(store):
         assert (await removed.json())["status"] == "removed"
         gone = await client.get(f"/api/community/posts/{post['id']}", headers=ORIGIN)
         assert gone.status == 404
+
+# ── غرف المحادثة ─────────────────────────────────────────────────────────
+
+async def _send(client, token: str, text: str, room: str = "general"):
+    return await client.post(
+        f"/api/community/rooms/{room}/messages",
+        json={"text": text},
+        headers={**ORIGIN, **_auth(token)},
+    )
+
+
+async def test_rooms_list_shows_general_room(store):
+    async with await _client(store) as client:
+        data = await (await client.get("/api/community/rooms", headers=ORIGIN)).json()
+        assert data["ok"] is True
+        assert [r["id"] for r in data["rooms"]] == ["general"]
+        assert data["rooms"][0]["messages"] == 0
+        assert data["rooms"][0]["last"] is None
+
+
+async def test_message_cursor_returns_only_new_and_never_repeats(store):
+    async with await _client(store) as client:
+        first = (await _register(client, "عمر"))["token"]
+        second = (await _register(client, "سارة"))["token"]
+
+        sent = await _send(client, first, "السلام عليكم")
+        assert sent.status == 201
+        message = (await sent.json())["message"]
+        assert message["mine"] is True and message["text"] == "السلام عليكم"
+
+        opening = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert [m["text"] for m in opening["messages"]] == ["السلام عليكم"]
+        cursor = opening["cursor"]
+        assert cursor == message["id"]
+
+        await _send(client, second, "وعليكم السلام")
+        fresh = await (
+            await client.get(
+                f"/api/community/rooms/general/messages?after={cursor}", headers=ORIGIN
+            )
+        ).json()
+        assert [m["text"] for m in fresh["messages"]] == ["وعليكم السلام"]
+        assert fresh["cursor"] > cursor
+
+        again = await (
+            await client.get(
+                f"/api/community/rooms/general/messages?after={fresh['cursor']}", headers=ORIGIN
+            )
+        ).json()
+        assert again["messages"] == []
+        assert again["cursor"] == fresh["cursor"]
+
+
+async def test_room_keeps_only_last_fifty(store):
+    async with await _client(store) as client:
+        token = (await _register(client))["token"]
+        stamp = community._stamp()
+
+        def bulk(conn):
+            for i in range(60):
+                conn.execute(
+                    "INSERT INTO messages (room, user_id, text, created_at, status)"
+                    " VALUES ('general', 1, ?, ?, 'visible')",
+                    (f"رسالة {i}", stamp),
+                )
+
+        await store.run(bulk)
+        data = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert len(data["messages"]) == community.CHAT_PAGE_DEFAULT
+        assert data["messages"][0]["text"] == "رسالة 10"
+        assert data["messages"][-1]["text"] == "رسالة 59"
+        assert data["cursor"] == data["messages"][-1]["id"]
+
+
+async def test_message_rate_limit_is_three_seconds(store):
+    async with await _client(store) as client:
+        token = (await _register(client))["token"]
+        assert (await _send(client, token, "أول رسالة")).status == 201
+        assert (await _send(client, token, "تاني رسالة بسرعة")).status == 429
+
+
+async def test_messages_need_account_and_known_room(store):
+    async with await _client(store) as client:
+        token = (await _register(client))["token"]
+        anon = await client.post(
+            "/api/community/rooms/general/messages", json={"text": "من غير حساب"}, headers=ORIGIN
+        )
+        assert anon.status == 401
+        unknown = await _send(client, token, "في غرفة مش موجودة", room="nope")
+        assert unknown.status == 404
+        empty = await _send(client, token, "   ")
+        assert empty.status == 400
+
+
+async def test_two_reports_hide_message_until_review(store):
+    async with await _client(store) as client:
+        author = (await _register(client, "عمر"))["token"]
+        first = (await _register(client, "سارة"))["token"]
+        second = (await _register(client, "خالد"))["token"]
+        stranger = (await _register(client, "منى"))["token"]
+
+        message = (await (await _send(client, author, "كلام وحش")).json())["message"]
+
+        one = await client.post(
+            f"/api/community/messages/{message['id']}/report", json={}, headers={**ORIGIN, **_auth(first)}
+        )
+        assert (await one.json())["hidden"] is False
+        two = await client.post(
+            f"/api/community/messages/{message['id']}/report", json={}, headers={**ORIGIN, **_auth(second)}
+        )
+        assert (await two.json())["hidden"] is True
+
+        seen = await (
+            await client.get("/api/community/rooms/general/messages", headers={**ORIGIN, **_auth(stranger)})
+        ).json()
+        assert seen["messages"] == []
+
+        mine = await (
+            await client.get("/api/community/rooms/general/messages", headers={**ORIGIN, **_auth(author)})
+        ).json()
+        assert mine["messages"][0]["hidden"] is True
+
+        review = await (
+            await client.get("/api/community/review", headers={**ORIGIN, **_auth(ADMIN)})
+        ).json()
+        assert [m["id"] for m in review["messages"]] == [message["id"]]
+        assert review["messages"][0]["kind"] == "message"
+        assert review["messages"][0]["reports"] == 2
+
+        kept = await client.post(
+            "/api/community/review",
+            json={"kind": "message", "id": message["id"], "action": "keep"},
+            headers={**ORIGIN, **_auth(ADMIN)},
+        )
+        assert (await kept.json())["status"] == "visible"
+        back = await (
+            await client.get("/api/community/rooms/general/messages", headers={**ORIGIN, **_auth(stranger)})
+        ).json()
+        assert [m["id"] for m in back["messages"]] == [message["id"]]
+
+        removed = await client.post(
+            "/api/community/review",
+            json={"kind": "message", "id": message["id"], "action": "remove"},
+            headers={**ORIGIN, **_auth(ADMIN)},
+        )
+        assert (await removed.json())["status"] == "removed"
+        gone = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert gone["messages"] == []
+
+
+async def test_author_cannot_report_own_message(store):
+    async with await _client(store) as client:
+        token = (await _register(client))["token"]
+        message = (await (await _send(client, token, "رسالتي")).json())["message"]
+        resp = await client.post(
+            f"/api/community/messages/{message['id']}/report",
+            json={},
+            headers={**ORIGIN, **_auth(token)},
+        )
+        assert resp.status == 400
