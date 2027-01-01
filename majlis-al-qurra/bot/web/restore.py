@@ -22,12 +22,42 @@ from bot.web.store import data_dir
 logger = logging.getLogger(__name__)
 
 PENDING_NAME = "pending-restore.zip"
+ATTEMPTS_NAME = "pending-restore.attempts"
+MAX_ATTEMPTS = 2
 DB_MEMBER = "majlis.db"
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 
 
 def pending_path() -> Path:
     return data_dir() / PENDING_NAME
+
+
+def attempts_path() -> Path:
+    return data_dir() / ATTEMPTS_NAME
+
+
+def _attempts() -> int:
+    try:
+        return int(attempts_path().read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _set_attempts(value: int) -> None:
+    try:
+        attempts_path().write_text(str(value), encoding="utf-8")
+    except OSError:
+        logger.debug("could not record restore attempt", exc_info=True)
+
+
+def discard_pending(reason: str) -> None:
+    """يتخلص من الحزمة المتخزنة بعد فشل متكرر أو بعد التطبيق."""
+    for path in (pending_path(), attempts_path()):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("could not remove %s", path, exc_info=True)
+    logger.warning("pending restore discarded: %s", reason)
 
 
 def db_path() -> Path:
@@ -86,8 +116,22 @@ def apply_pending_restore() -> dict:
         live.parent.mkdir(parents=True, exist_ok=True)
         safety_dir = archive_dir()
         safety_dir.mkdir(parents=True, exist_ok=True)
+        # نسخة الأمان تلتهم ٥٩ ميجا؛ لا نعملها إلا لو فيه مساحة تكفي القاعدة
+        # الجديدة + مساحة تنفّس. ولو المساحة ضيقة، الحزمة نفسها هي الرجوع.
+        from bot.services.disk_cleanup import free_bytes
+
+        needed = 64 * 1024 * 1024
         if live.exists():
+            try:
+                needed += live.stat().st_size
+            except OSError:
+                pass
+        if live.exists() and free_bytes() >= needed:
             shutil.copy2(live, safety_dir / f"pre_restore_{stamp}.db")
+        elif live.exists():
+            logger.warning(
+                "skipping pre-restore safety copy: free=%s needed=%s", free_bytes(), needed
+            )
         with zipfile.ZipFile(target) as bundle:
             names = bundle.namelist()
             tmp = live.with_suffix(live.suffix + ".incoming")
@@ -102,7 +146,7 @@ def apply_pending_restore() -> dict:
                 with bundle.open(EXAM_RESULTS_FILE) as src, results.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
                 restored_results = True
-        target.unlink(missing_ok=True)
+        discard_pending("applied")
         summary = {
             "applied": True,
             "database": str(live),
@@ -114,4 +158,9 @@ def apply_pending_restore() -> dict:
         return summary
     except Exception:  # noqa: BLE001 - الوضع الحالي يبقى كما هو، والحزمة تبقى للتشخيص
         logger.exception("pending restore failed; keeping the current database")
-        return {"applied": False, "error": "restore_failed"}
+        tries = _attempts() + 1
+        if tries >= MAX_ATTEMPTS:
+            discard_pending(f"failed {tries} times")
+        else:
+            _set_attempts(tries)
+        return {"applied": False, "error": "restore_failed", "attempts": tries}

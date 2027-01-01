@@ -114,6 +114,18 @@ async def create_archive(session: AsyncSession | None = None) -> Path:
         if results.exists():
             bundle.write(results, EXAM_RESULTS_FILE)
         bundle.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    # النسخة الخام ٥٩ ميجا والقرص ٥٠٠: الحزمة المضغوطة تكفي، فنمسحها فورًا
+    # ونبقي أحدث حزمتين فقط.
+    try:
+        db_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        from bot.services.disk_cleanup import cleanup
+
+        cleanup()
+    except Exception:  # noqa: BLE001 - التنظيف لا يفشل النسخ
+        pass
     return archive
 
 

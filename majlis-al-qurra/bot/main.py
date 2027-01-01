@@ -155,8 +155,13 @@ async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
+    from bot.services.disk_cleanup import cleanup
     from bot.web.restore import apply_pending_restore
 
+    try:
+        cleanup()
+    except Exception:  # noqa: BLE001 - التنظيف لا يمنع الإقلاع
+        logger.exception("data dir cleanup failed")
     restored = apply_pending_restore()
     if restored.get("applied"):
         logger.warning("database restored from a staged backup: %s", restored)
