@@ -345,8 +345,10 @@ def build_app(
     app.router.add_post("/api/restore", stage_restore)
 
     from bot.web.ai_assistant import add_ai_routes
+    from bot.web.events import add_events_routes
 
     add_ai_routes(app)
+    add_events_routes(app, store=results)
     return app
 
 
