@@ -98,3 +98,13 @@ async def test_backup_endpoint_needs_the_token(tmp_path, monkeypatch):
         assert ok.headers["Content-Type"] == "application/zip"
         body = await ok.read()
         assert body[:2] == b"PK"
+
+
+def test_export_timezone_is_cairo_not_the_bot_default(monkeypatch):
+    """التصدير ٢٣:٣٠ القاهرة، لا ٢٣:٣٠ الرياض (فرق ساعتين)."""
+    monkeypatch.delenv("BACKUP_TZ", raising=False)
+    tz = backups._tz()
+    assert getattr(tz, "key", "") == "Africa/Cairo"
+    now = datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)  # ٢٢:٠٠ القاهرة
+    target = backups.next_run(now, 23, 30, tz)
+    assert target.astimezone(timezone.utc) == datetime(2026, 12, 31, 21, 30, tzinfo=timezone.utc)

@@ -42,7 +42,12 @@ def status() -> dict:
 
 
 def _tz() -> ZoneInfo | timezone:
-    name = (getattr(get_settings(), "default_timezone", "") or "Africa/Cairo").strip()
+    """توقيت التصدير: القاهرة صريحًا، لا توقيت البوت العام.
+
+    default_timezone الافتراضي في الإعدادات هو Asia/Riyadh، ولو استُخدم هنا
+    يُحسب ٢٣:٣٠ بتوقيت الرياض أي ٢٢:٣٠ بالقاهرة، فيفوت موعد التصدير اليومي.
+    """
+    name = (os.getenv("BACKUP_TZ") or "Africa/Cairo").strip()
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
