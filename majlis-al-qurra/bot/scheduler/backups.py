@@ -25,6 +25,21 @@ DEFAULT_HOUR = 23
 DEFAULT_MINUTE = 30
 KEEP = 7
 
+_state: dict[str, object] = {
+    "last_attempt_at": None,
+    "last_success_at": None,
+    "last_name": None,
+    "last_size": None,
+    "last_error": None,
+    "next_run_at": None,
+    "delivered_to_owner": None,
+}
+
+
+def status() -> dict:
+    """حالة التصدير كما تُقرأ من /health: وقت المحاولة والنجاح وآخر خطأ."""
+    return dict(_state)
+
 
 def _tz() -> ZoneInfo | timezone:
     name = (getattr(get_settings(), "default_timezone", "") or "Africa/Cairo").strip()
@@ -59,36 +74,83 @@ def next_run(now: datetime, hour: int, minute: int, tz) -> datetime:
     return candidate
 
 
-async def export_once(bot: Bot | None = None, owner_id: int | None = None) -> Path:
-    """ينشئ الحزمة، يرسلها للمالك إن أمكن، ويبقي آخر النسخ فقط."""
-    path = await create_archive()
+async def export_once(
+    bot: Bot | None = None, owner_id: int | None = None, deliver: bool = True
+) -> Path:
+    """ينشئ الحزمة، يرسلها للمالك إن أمكن، ويبقي آخر النسخ فقط.
+
+    كل خطوة تُسجَّل، وتُحفظ حالتها في _state لتُقرأ من /health — فلا يمرّ
+    فشل صامت مرة أخرى.
+    """
+    _state["last_attempt_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        path = await create_archive()
+    except Exception as exc:  # noqa: BLE001 - الخطأ يُسجَّل ويُعاد رفعه
+        _state["last_error"] = f"archive: {exc}"
+        logger.exception("backup archive could not be built")
+        raise
     prune_archives(KEEP)
+    size = path.stat().st_size
+    _state.update(
+        {
+            "last_name": path.name,
+            "last_size": size,
+            "last_success_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "last_error": None,
+        }
+    )
+    logger.info("backup archive ready: %s (%s bytes)", path.name, size)
     target = owner_id or getattr(get_settings(), "owner_id", 0)
-    if bot is not None and target and target > 0:
-        size_kb = max(1, path.stat().st_size // 1024)
-        try:
-            await bot.send_document(
-                target,
-                FSInputFile(path, filename=path.name),
-                caption=(
-                    "💾 <b>نسخة بيانات البوت</b>\n"
-                    f"{path.name} — {size_kb} كيلوبايت\n"
-                    "تحتوي قاعدة البيانات ونتايج الامتحانات حتى هذه اللحظة."
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 - فشل الإرسال لا يلغي النسخة
-            logger.warning("could not send the backup archive to the owner: %s", exc)
-    logger.info("backup archive ready: %s", path)
+    if not deliver:
+        _state["delivered_to_owner"] = False
+        return path
+    if bot is None or not target or target <= 0:
+        _state["delivered_to_owner"] = False
+        _state["last_error"] = "no owner id for delivery"
+        logger.warning("backup archive not delivered: owner id is missing")
+        return path
+    size_kb = max(1, size // 1024)
+    try:
+        await bot.send_document(
+            target,
+            FSInputFile(path, filename=path.name),
+            caption=(
+                "💾 <b>نسخة بيانات البوت</b>\n"
+                f"{path.name} — {size_kb} كيلوبايت\n"
+                "تحتوي قاعدة البيانات ونتايج الامتحانات حتى هذه اللحظة."
+            ),
+        )
+        _state["delivered_to_owner"] = True
+        logger.info("backup archive sent to the owner (%s kb)", size_kb)
+    except Exception as exc:  # noqa: BLE001 - فشل الإرسال لا يلغي النسخة
+        _state["delivered_to_owner"] = False
+        _state["last_error"] = f"telegram: {exc}"
+        logger.warning("could not send the backup archive to the owner: %s", exc)
     return path
 
 
 async def backup_loop(bot: Bot) -> None:
-    """عامل دائم: ينام حتى وقت التصدير ثم ينفّذ، ويعيد الحساب كل يوم."""
+    """عامل دائم: تصدير عند الإقلاع إن لزم، ثم تصدير يومي في الموعد.
+
+    التصدير عند الإقلاع لا يُرسَل للمالك؛ غايته أن توجد حزمة جاهزة بعد كل
+    deploy وأن تظهر الحالة في /health فورًا.
+    """
+    try:
+        await export_once(bot, deliver=False)
+        logger.info("startup export done; status=%s", status())
+    except Exception:  # noqa: BLE001 - فشل التصدير لا يوقف البوت
+        logger.exception("startup export failed")
     while True:
         now = datetime.now(timezone.utc)
         target = next_run(now, backup_hour(), backup_minute(), _tz())
         delay = max(30.0, (target - now).total_seconds())
-        logger.info("next data export at %s", target.isoformat(timespec="minutes"))
+        _state["next_run_at"] = target.astimezone(timezone.utc).isoformat(timespec="seconds")
+        logger.info(
+            "next data export at %s local (%s UTC), in %s seconds",
+            target.isoformat(timespec="minutes"),
+            _state["next_run_at"],
+            int(delay),
+        )
         await asyncio.sleep(delay)
         try:
             await export_once(bot)

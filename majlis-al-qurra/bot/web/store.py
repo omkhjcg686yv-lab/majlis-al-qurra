@@ -143,24 +143,48 @@ class ResultStore:
             row.get("total"),
         )
 
-    async def import_rows(self, rows: list[dict], submitted_at: str) -> tuple[int, int]:
-        """يرجّع صفوفًا محفوظة خارج الحاوية بعد deploy، بلا تكرار.
+    async def import_rows(self, rows: list[dict]) -> tuple[int, int, int]:
+        """يرجّع صفوفًا محفوظة خارج الحاوية بعد deploy، بلا تكرار ويصحّح التاريخ.
 
-        يعيد (عدد المضاف، عدد المتخطى). التكرار يُقاس بالمفتاح لا بالمعرّف،
-        لأن المعرّفات تبدأ من جديد في حاوية جديدة.
+        يعيد (مضاف، محدَّث، متخطى). الصف الموجود بنفس المفتاح لا يُضاف ثانيًا،
+        لكن إن جاء بـ submitted_at مختلف يُصحَّح تاريخه — وهذا هو الغرض من
+        إعادة الاستيراد بعد ديبلوي مسح التواريخ.
         """
         async with self._lock:
-            seen = {self._identity(row) for row in self._rows}
-        imported = skipped = 0
+            index = {self._identity(row): row for row in self._rows}
+        imported = updated = skipped = 0
         for row in rows:
             key = self._identity(row)
-            if key in seen:
-                skipped += 1
+            stamp = str(row.get("submitted_at") or "").strip()
+            existing = index.get(key)
+            if existing is not None:
+                if stamp and existing.get("submitted_at") != stamp:
+                    existing["submitted_at"] = stamp
+                    updated += 1
+                else:
+                    skipped += 1
                 continue
-            await self.add(row, submitted_at)
-            seen.add(key)
+            data = {k: row.get(k) for k in ("name", "phone", "exam", "score", "total")}
+            created = await self.add(data, stamp)
+            index[key] = created
             imported += 1
-        return imported, skipped
+        if updated:
+            self._rewrite()
+        return imported, updated, skipped
+
+    def _rewrite(self) -> None:
+        """يعيد كتابة الملف كاملًا بعد تصحيح تواريخ صفوف موجودة."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8") as handle:
+                for row in self._rows:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.replace(self.path)
+        except OSError:
+            logger.exception("could not rewrite stored exam results")
 
     def rows_since(self, cursor_id: int, limit: int) -> list[dict]:
         out: list[dict] = []

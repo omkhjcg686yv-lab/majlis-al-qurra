@@ -69,7 +69,7 @@ def _text(value, limit: int) -> str:
     return " ".join(value.split())[:limit]
 
 
-def validate(payload) -> tuple[dict | None, str]:
+def validate(payload, allow_empty_exam: bool = False) -> tuple[dict | None, str]:
     """يعيد (بيانات نظيفة) أو (None، سبب رفض عام لا يكشف تفاصيل داخلية)."""
     if not isinstance(payload, dict):
         return None, "invalid"
@@ -78,12 +78,14 @@ def validate(payload) -> tuple[dict | None, str]:
     raw_exam = payload.get("exam")
     if isinstance(raw_exam, str) and len(raw_exam.strip()) > 40:
         return None, "invalid"
-    exam = _text(raw_exam, 40) or "exam"
+    exam = _text(raw_exam, 40)
+    if not exam and not allow_empty_exam:
+        exam = "exam"
     if len(name) < 2:
         return None, "invalid"
     if not PHONE_RE.match(phone):
         return None, "invalid"
-    if not EXAM_RE.match(exam):
+    if exam and not EXAM_RE.match(exam):
         return None, "invalid"
     try:
         score = int(payload.get("score"))
@@ -95,12 +97,35 @@ def validate(payload) -> tuple[dict | None, str]:
     return {"name": name, "phone": phone, "exam": exam, "score": score, "total": total}, ""
 
 
-def _stamp(tz_name: str = "Africa/Cairo") -> str:
+def _tz(tz_name: str = "Africa/Cairo") -> ZoneInfo:
     try:
-        tz = ZoneInfo(tz_name)
+        return ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError):
-        tz = ZoneInfo("Africa/Cairo")
-    return datetime.now(tz).isoformat(timespec="seconds")
+        return ZoneInfo("Africa/Cairo")
+
+
+def _stamp(tz_name: str = "Africa/Cairo") -> str:
+    return datetime.now(_tz(tz_name)).isoformat(timespec="seconds")
+
+
+def _clean_stamp(raw, tz_name: str = "Africa/Cairo") -> str:
+    """تاريخ التسليم الأصلي إن كان صالحًا، وإلا وقت الاستيراد.
+
+    الاستيراد يجب أن يحفظ وقت وصول النتيجة الحقيقي، لا وقت إعادة إدخالها،
+    وإلا اختلّ ترتيب الشهادات ومقارنة الأعلى.
+    """
+    text = str(raw or "").strip()
+    if text:
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            tz = _tz(tz_name)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=tz)
+            return moment.astimezone(tz).isoformat(timespec="seconds")
+    return _stamp(tz_name)
 
 
 def _parse_cursor(raw: str) -> tuple[int, str]:
@@ -150,7 +175,14 @@ def build_app(
     app.middlewares.append(cors)
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        body = {"ok": True}
+        try:
+            from bot.scheduler.backups import status as backup_status
+
+            body["backup"] = backup_status()
+        except Exception:  # noqa: BLE001 - الحالة إضافة، وفشلها لا يخفي صحة الخدمة
+            logger.debug("backup status unavailable", exc_info=True)
+        return web.json_response(body)
 
     async def submit(request: web.Request) -> web.Response:
         if request.content_length and request.content_length > MAX_BODY:
@@ -238,13 +270,18 @@ def build_app(
             return web.json_response({"ok": False, "error": "invalid"}, status=400)
         clean: list[dict] = []
         for item in rows:
-            data, reason = validate(item)
+            data, reason = validate(item, allow_empty_exam=True)
             if data is None:
                 return web.json_response({"ok": False, "error": "invalid", "reason": reason}, status=400)
+            data["submitted_at"] = _clean_stamp(item.get("submitted_at"), tz_name)
             clean.append(data)
-        imported, skipped = await results.import_rows(clean, _stamp(tz_name))
-        logger.info("exam results imported: %s added, %s skipped", imported, skipped)
-        return web.json_response({"ok": True, "imported": imported, "skipped": skipped})
+        imported, updated, skipped = await results.import_rows(clean)
+        logger.info(
+            "exam results imported: %s added, %s updated, %s skipped", imported, updated, skipped
+        )
+        return web.json_response(
+            {"ok": True, "imported": imported, "updated": updated, "skipped": skipped}
+        )
 
     app.router.add_post("/api/exam-results/import", import_results)
     return app
