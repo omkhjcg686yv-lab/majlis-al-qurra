@@ -19,13 +19,26 @@ GOOD = {
 }
 
 
-async def _client(tmp_path, monkeypatch, *, key: bool = True, token: str = "secret-token"):
+def _isolate_keys(tmp_path, monkeypatch, *, key: bool = True):
+    """يعزل ملف المفاتيح داخل مجلد الاختبار ويمنع أي توليد حقيقي."""
+    monkeypatch.delenv("VAPID_KEY_PATH", raising=False)
+    monkeypatch.setattr(push, "vapid_path", lambda: tmp_path / "vapid.json")
     if key:
         monkeypatch.setenv("VAPID_PUBLIC_KEY", "pub-key")
         monkeypatch.setenv("VAPID_PRIVATE_KEY", "priv-key")
     else:
         monkeypatch.delenv("VAPID_PUBLIC_KEY", raising=False)
         monkeypatch.delenv("VAPID_PRIVATE_KEY", raising=False)
+
+        def boom():
+            raise ImportError("cryptography is not installed")
+
+        monkeypatch.setattr(push, "generate_vapid_keys", boom)
+    push.reset_cache()
+
+
+async def _client(tmp_path, monkeypatch, *, key: bool = True, token: str = "secret-token"):
+    _isolate_keys(tmp_path, monkeypatch, key=key)
     store = push.SubscriptionStore(tmp_path / "push.json")
     app = push.build_push_app(store=store, admin_token=token)
     return TestClient(TestServer(app)), store
@@ -139,11 +152,66 @@ async def test_not_configured_is_reported_not_crashed(tmp_path, monkeypatch):
         assert (await resp.json())["error"] == "not_configured"
 
 
-async def test_push_routes_mounted_on_the_web_app():
+async def test_push_routes_mounted_on_the_web_app(tmp_path, monkeypatch):
     from bot.web import exam_results
 
+    _isolate_keys(tmp_path, monkeypatch)
     app = exam_results.build_app(None, owner_id=7001, token="t")
     paths = {(r.method, r.resource.canonical) for r in app.router.routes()}
     assert ("POST", push.SUBSCRIBE_PATH) in paths
     assert ("POST", push.UNSUBSCRIBE_PATH) in paths
     assert ("GET", push.PUBLIC_KEY_PATH) in paths
+
+
+def test_keys_are_generated_once_and_saved_private(tmp_path, monkeypatch):
+    """بلا متغيرات ولا ملف: يُولَّد زوج مرة واحدة ويُحفظ بصلاحيات ٦٠٠."""
+    _isolate_keys(tmp_path, monkeypatch, key=False)
+    monkeypatch.setattr(push, "generate_vapid_keys", lambda: ("pub-generated", "priv-generated"))
+    path = tmp_path / "vapid.json"
+
+    keys = push.ensure_vapid()
+    assert keys["source"] == "generated"
+    assert keys["public"] == "pub-generated" and keys["private"] == "priv-generated"
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["public_key"] == "pub-generated"
+    assert saved["private_key"] == "priv-generated"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    push.reset_cache()
+
+    def refuse():
+        raise AssertionError("keys must not be regenerated")
+
+    monkeypatch.setattr(push, "generate_vapid_keys", refuse)
+    again = push.ensure_vapid()
+    assert again["source"] == "file"
+    assert again["public"] == "pub-generated"
+    push.reset_cache()
+
+
+def test_env_keys_win_over_the_file(tmp_path, monkeypatch):
+    _isolate_keys(tmp_path, monkeypatch)
+    (tmp_path / "vapid.json").write_text(
+        json.dumps({"public_key": "file-pub", "private_key": "file-priv"}), encoding="utf-8"
+    )
+    keys = push.ensure_vapid()
+    assert keys["source"] == "env"
+    assert keys["public"] == "pub-key" and keys["private"] == "priv-key"
+    push.reset_cache()
+
+
+async def test_public_key_is_real_after_generation(tmp_path, monkeypatch):
+    """الواجهة تحتاج المفتاح الحقيقي وenabled=true من غير أي إعداد يدوي."""
+    _isolate_keys(tmp_path, monkeypatch, key=False)
+    store = push.SubscriptionStore(tmp_path / "push.json")
+    monkeypatch.setattr(push, "generate_vapid_keys", lambda: ("pub-generated", "priv-generated"))
+    push.reset_cache()
+    app = push.build_push_app(store=store, admin_token="secret-token")
+    client = TestClient(TestServer(app))
+    async with client:
+        body = await (await client.get(push.PUBLIC_KEY_PATH, headers=ORIGIN)).json()
+        assert body["publicKey"] == "pub-generated"
+        assert body["enabled"] is True
+        assert "priv-generated" not in json.dumps(body)
+    push.reset_cache()

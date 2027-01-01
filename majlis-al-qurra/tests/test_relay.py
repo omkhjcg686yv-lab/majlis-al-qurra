@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from bot.web import relay
 from bot.web.store import get_token
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeResponse:
@@ -84,7 +87,7 @@ def test_token_is_generated_once_and_stays_the_same(tmp_path, monkeypatch):
     assert first == get_token()          # ثابت داخل التشغيل الواحد
     store._TOKEN = None
     assert get_token() == first          # نفسه بعد إعادة التشغيل: محفوظ على القرص
-    source = open("bot/web/store.py", encoding="utf-8").read()
+    source = (ROOT / "bot" / "web" / "store.py").read_text(encoding="utf-8")
     assert "DEFAULT_READ_TOKEN" not in source
     # لا ثابت طويل يشبه السرّ في الملف
     assert not any(len(part) > 24 and part.isalnum() for part in source.replace('"', " ").split())

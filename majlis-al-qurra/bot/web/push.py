@@ -1,13 +1,16 @@
 """إشعارات Web Push: اشتراك المتصفح، وحفظه، وإرسال من السيرفر بمفاتيح VAPID.
 
-المفاتيح تُقرأ من البيئة فقط (`VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY`,
-`VAPID_SUBJECT`) ولا تُرجع أبدًا؛ المسار العام يرجّع المفتاح العام وحده لأنه
+المفاتيح: لو فيه `VAPID_PRIVATE_KEY`/`VAPID_PUBLIC_KEY` في البيئة تُستخدم أولًا؛
+وإلا تُقرأ من ملف داخل مجلد البيانات؛ وإن لم يوجد الملف يُولَّد زوج مفاتيح مرة
+واحدة ويُحفظ هناك بصلاحيات ٦٠٠. لا حاجة أن يضع أحد أي متغيّر بإيده. المفتاح
+الخاص لا يُرجع ولا يُسجَّل أبدًا؛ المسار العام يرجّع المفتاح العام وحده لأنه
 مصمم أصلًا ليكون عامًا. الاشتراكات تُحفظ في ملف داخل مجلد البيانات فتبقى بعد
 أي deploy. ولا نلمس أي مسار قائم: هذا الملف يضيف مسارات تحت /api/push فقط.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -42,12 +45,115 @@ def store_path() -> Path:
     return data_dir() / "push_subscriptions.json"
 
 
+VAPID_FILE = "vapid.json"
+
+_KEYS: dict[str, str] | None = None
+
+
+def vapid_path() -> Path:
+    override = os.environ.get("VAPID_KEY_PATH", "").strip()
+    if override:
+        return Path(override)
+    return data_dir() / VAPID_FILE
+
+
+def _b64u(raw: bytes) -> str:
+    """base64url بلا حشو — الشكل الذي يفهمه Web Push."""
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def generate_vapid_keys() -> tuple[str, str]:
+    """زوج مفاتيح VAPID جديد: (العام، الخاص) بصيغة base64url."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    private_bytes = private_key.private_numbers().private_value.to_bytes(32, "big")
+    public_bytes = private_key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    return _b64u(public_bytes), _b64u(private_bytes)
+
+
+def _read_key_file(path: Path) -> dict[str, str] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        logger.exception("vapid key file is unreadable; a new pair will be generated")
+        return None
+    if not isinstance(data, dict):
+        return None
+    public = str(data.get("public_key") or "").strip()
+    private = str(data.get("private_key") or "").strip()
+    if not public or not private:
+        return None
+    return {"public": public, "private": private, "source": "file"}
+
+
+def _write_key_file(path: Path, public: str, private: str) -> bool:
+    """كتابة ذرّية بصلاحيات ٦٠٠ — المفتاح الخاص لا يخرج من السيرفر."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        payload = {"public_key": public, "private_key": private, "created_at": int(time.time())}
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:  # pragma: no cover - منصة لا تدعم chmod
+            pass
+        return True
+    except OSError:
+        logger.exception("could not persist vapid keys")
+        return False
+
+
+def ensure_vapid() -> dict[str, str]:
+    """يضمن وجود زوج مفاتيح جاهز: البيئة، ثم الملف، ثم توليد مرة واحدة."""
+    global _KEYS
+    if _KEYS is not None:
+        return _KEYS
+    env_public = (os.environ.get("VAPID_PUBLIC_KEY") or "").strip()
+    env_private = (os.environ.get("VAPID_PRIVATE_KEY") or "").strip()
+    if env_public and env_private:
+        _KEYS = {"public": env_public, "private": env_private, "source": "env"}
+        return _KEYS
+    path = vapid_path()
+    stored = _read_key_file(path)
+    if stored is not None:
+        _KEYS = stored
+        logger.info("vapid keys loaded from %s", path)
+        return _KEYS
+    try:
+        public, private = generate_vapid_keys()
+    except Exception:  # noqa: BLE001 - لو المكتبة غائبة نكمل بلا إشعارات
+        logger.exception("could not generate vapid keys")
+        _KEYS = {"public": env_public, "private": env_private, "source": "none"}
+        return _KEYS
+    if not _write_key_file(path, public, private):
+        _KEYS = {"public": public, "private": private, "source": "memory"}
+    else:
+        logger.info("vapid keys generated and saved to %s", path)
+        _KEYS = {"public": public, "private": private, "source": "generated"}
+    return _KEYS
+
+
+def reset_cache() -> None:
+    """للاختبارات: تفريغ الذاكرة المؤقتة للمفاتيح."""
+    global _KEYS
+    _KEYS = None
+
+
 def vapid_public_key() -> str:
-    return (os.environ.get("VAPID_PUBLIC_KEY") or "").strip()
+    return ensure_vapid().get("public", "")
 
 
 def vapid_private_key() -> str:
-    return (os.environ.get("VAPID_PRIVATE_KEY") or "").strip()
+    return ensure_vapid().get("private", "")
 
 
 def vapid_subject() -> str:
@@ -55,7 +161,8 @@ def vapid_subject() -> str:
 
 
 def push_ready() -> bool:
-    return bool(vapid_public_key() and vapid_private_key())
+    keys = ensure_vapid()
+    return bool(keys.get("public") and keys.get("private"))
 
 
 class SubscriptionStore:
@@ -310,6 +417,16 @@ def build_push_app(app: web.Application | None = None, store: SubscriptionStore 
     async def options(request: web.Request) -> web.Response:
         return web.json_response({}, status=204, headers=_cors_headers(_origin(request)))
 
+    async def ready(_app: web.Application) -> None:
+        """توليد المفاتيح أول ما يقوم السيرفر، وأيضًا أول استخدام لو فشل التوليد."""
+        try:
+            keys = await asyncio.to_thread(ensure_vapid)
+            logger.info("web push keys ready (source=%s)", keys.get("source"))
+        except Exception:  # noqa: BLE001 - لا نُسقط السيرفر بسبب الإشعارات
+            logger.exception("web push key setup failed")
+
+    app.on_startup.append(ready)
+
     for path in (SUBSCRIBE_PATH, UNSUBSCRIBE_PATH, PUBLIC_KEY_PATH, TEST_PATH):
         app.router.add_route("OPTIONS", path, options)
     app.router.add_post(SUBSCRIBE_PATH, subscribe)
@@ -321,3 +438,7 @@ def build_push_app(app: web.Application | None = None, store: SubscriptionStore 
 
 def add_push_routes(app: web.Application, admin_token: str | None = None) -> None:
     build_push_app(app, admin_token=admin_token)
+    try:
+        ensure_vapid()
+    except Exception:  # noqa: BLE001 - الإشعارات لا تُسقط الإقلاع
+        logger.exception("web push key setup failed at import")
