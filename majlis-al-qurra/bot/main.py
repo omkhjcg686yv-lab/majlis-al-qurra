@@ -155,6 +155,11 @@ async def _watch_tunnel(bot: Bot, settings, port: int) -> None:
 
 
 async def on_startup(bot: Bot, background_tasks: list[asyncio.Task]) -> None:
+    from bot.web.restore import apply_pending_restore
+
+    restored = apply_pending_restore()
+    if restored.get("applied"):
+        logger.warning("database restored from a staged backup: %s", restored)
     await init_db()
     session_factory = get_session_factory()
     async with session_factory() as session:

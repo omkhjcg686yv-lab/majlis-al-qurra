@@ -293,6 +293,36 @@ def build_app(
 
     app.router.add_post("/api/exam-results/import", import_results)
 
+    async def stage_restore(request: web.Request) -> web.Response:
+        """يستقبل حزمة نسخة احتياطية ويخزّنها للتطبيق عند الإقلاع التالي.
+
+        لا نستبدل قاعدة البيانات والقاعدة مفتوحة: التطبيق يحتاج restart، ولهذا
+        الرد يقول staged لا applied.
+        """
+        from bot.web import restore
+
+        if not _bearer_ok(request, read_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        if request.content_length and request.content_length > restore.MAX_ARCHIVE_BYTES:
+            return web.json_response({"ok": False, "error": "too_large"}, status=413)
+        try:
+            body = await request.read()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "invalid"}, status=400)
+        force = request.query.get("force") in {"1", "true", "yes"}
+        try:
+            summary = restore.stage(body, force=force)
+        except FileExistsError:
+            return web.json_response({"ok": False, "error": "already_staged"}, status=409)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": "invalid", "reason": str(exc)}, status=400)
+        except Exception:  # noqa: BLE001
+            logger.exception("restore staging failed")
+            return web.json_response({"ok": False, "error": "unavailable"}, status=503)
+        return web.json_response({"ok": True, "staged": summary})
+
+    app.router.add_post("/api/restore", stage_restore)
+
     from bot.web.ai_assistant import add_ai_routes
 
     add_ai_routes(app)
