@@ -309,6 +309,38 @@ def build_app(
 
     app.router.add_post("/api/exam-results/import", import_results)
 
+    async def delete_result(request: web.Request) -> web.Response:
+        """حذف صف نتيجة بالمعرّف — بنفس سرّ القراءة، والحذف يُكتب على القرص."""
+        if not _bearer_ok(request, read_token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        raw_id = request.match_info.get("row_id", "")
+        try:
+            row_id = int(raw_id)
+        except (TypeError, ValueError):
+            return web.json_response(
+                {"ok": False, "error": "invalid_id", "message": "المعرّف لازم يكون رقمًا."},
+                status=400,
+            )
+        if row_id < 1:
+            return web.json_response(
+                {"ok": False, "error": "invalid_id", "message": "المعرّف لازم يكون أكبر من صفر."},
+                status=400,
+            )
+        try:
+            removed = await results.delete(row_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("exam result could not be deleted")
+            return web.json_response({"ok": False, "error": "unavailable"}, status=503)
+        if not removed:
+            return web.json_response(
+                {"ok": False, "error": "not_found", "message": f"مفيش صف بالمعرّف {row_id}."},
+                status=404,
+            )
+        logger.info("exam result %s deleted", row_id)
+        return web.json_response({"ok": True, "deleted": row_id})
+
+    app.router.add_delete("/api/exam-results/{row_id}", delete_result)
+
     async def stage_restore(request: web.Request) -> web.Response:
         """يستقبل حزمة نسخة احتياطية ويخزّنها للتطبيق عند الإقلاع التالي.
 

@@ -167,3 +167,53 @@ async def test_submission_does_not_depend_on_telegram(tmp_path):
         for i in range(3):
             payload = dict(GOOD, phone=f"0109999999{i}")
             assert (await client.post("/api/exam-result", json=payload)).status == 200
+
+
+async def test_delete_removes_a_row_and_persists(tmp_path):
+    async with await _client(tmp_path) as client:
+        for i in range(3):
+            payload = dict(GOOD, phone=f"0101234567{i}")
+            assert (await client.post("/api/exam-result", json=payload)).status == 200
+
+        deleted = await client.delete(
+            "/api/exam-results/2", headers={"Authorization": "Bearer secret-token"}
+        )
+        assert deleted.status == 200
+        assert (await deleted.json()) == {"ok": True, "deleted": 2}
+
+        remaining = await client.get(
+            "/api/exam-results", headers={"Authorization": "Bearer secret-token"}
+        )
+        ids = [row["id"] for row in (await remaining.json())["rows"]]
+        assert ids == [1, 3]
+
+    # الحذف مكتوب على القرص: مخزن جديد يقرأ نفس الملف لا يرى الصف
+    from bot.web.store import ResultStore
+
+    reloaded = ResultStore(tmp_path / "rows.jsonl")
+    assert [row["id"] for row in reloaded._rows] == [1, 3]
+
+
+async def test_delete_missing_row_is_404(tmp_path):
+    async with await _client(tmp_path) as client:
+        missing = await client.delete(
+            "/api/exam-results/999", headers={"Authorization": "Bearer secret-token"}
+        )
+        assert missing.status == 404
+        body = await missing.json()
+        assert body["error"] == "not_found"
+        assert "999" in body["message"]
+
+
+async def test_delete_requires_the_token(tmp_path):
+    async with await _client(tmp_path) as client:
+        assert (await client.post("/api/exam-result", json=GOOD)).status == 200
+        assert (await client.delete("/api/exam-results/1")).status == 401
+        wrong = await client.delete(
+            "/api/exam-results/1", headers={"Authorization": "Bearer nope"}
+        )
+        assert wrong.status == 401
+        still_there = await client.get(
+            "/api/exam-results", headers={"Authorization": "Bearer secret-token"}
+        )
+        assert (await still_there.json())["count"] == 1

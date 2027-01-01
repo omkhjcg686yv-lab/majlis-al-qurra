@@ -172,6 +172,21 @@ class ResultStore:
             self._rewrite()
         return imported, updated, skipped
 
+    async def delete(self, row_id: int) -> bool:
+        """يحذف صفًا واحدًا بالمعرّف ويكتب الملف فورًا، فالحذف يبقى بعد restart."""
+        async with self._lock:
+            for index, row in enumerate(self._rows):
+                try:
+                    same = int(row.get("id")) == int(row_id)
+                except (TypeError, ValueError):
+                    continue
+                if not same:
+                    continue
+                del self._rows[index]
+                self._rewrite()
+                return True
+        return False
+
     def _rewrite(self) -> None:
         """يعيد كتابة الملف كاملًا بعد تصحيح تواريخ صفوف موجودة."""
         try:
