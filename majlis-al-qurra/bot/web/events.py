@@ -30,6 +30,15 @@ ADHAN_WINDOW_MIN = 45        # يُعرض في الرد لمدة ٤٥ دقيقة
 WIRD_WINDOW_HOURS = 4        # ورد اليوم يظهر ٤ ساعات بعد وقته
 CAIRO = ZoneInfo("Africa/Cairo")
 CAIRO_LAT, CAIRO_LNG = 30.0444, 31.2357
+# المسارات الحقيقية في المنصة (app.js). أي رابط بره دي بيفتح الرئيسية.
+COMPETITIONS_ROUTE = "#/competitions"
+WIRD_ROUTE = "#/quran"
+ADHAN_ROUTE = "#/worship"
+KNOWN_ROUTES = {
+    "#/home", "#/quran", "#/library", "#/majalis", "#/account", "#/ilm",
+    "#/worship", "#/ai", "#/prayer", "#/radio", "#/notifs", "#/chat",
+    "#/adhkar", "#/competitions",
+}
 PRAYER_AR = {
     "fajr": "الفجر",
     "dhuhr": "الظهر",
@@ -93,7 +102,7 @@ async def _exam_items(limit: int = EXAMS_SHOWN) -> list[dict]:
                 "id": f"exam-{exam.id}",
                 "title": f"امتحان جديد: {exam.title}",
                 "body": " · ".join(parts) or "امتحان جديد على المنصة",
-                "url": "#/exams",
+                "url": COMPETITIONS_ROUTE,
                 "kind": "exam",
                 "ts": _iso(stamp),
             }
@@ -127,7 +136,7 @@ def _results_item(store) -> dict | None:
         "id": "results-24h",
         "title": "نتائج جديدة",
         "body": f"{recent} نتيجة وصلت في آخر ٢٤ ساعة",
-        "url": "#/exams",
+        "url": COMPETITIONS_ROUTE,
         "kind": "results",
         "ts": _iso(datetime.now(timezone.utc)),
     }
@@ -278,7 +287,7 @@ def _adhan_items(now: datetime) -> list[dict]:
                         "title": f"قرب وقت صلاة {PRAYER_AR.get(key, key)}",
                         "body": f"باقي {ADHAN_LEAD_MIN} دقايق لصلاة {PRAYER_AR.get(key, key)} — "
                         f"{local.strftime('%H:%M')} بتوقيت القاهرة",
-                        "url": "#/worship",
+                        "url": ADHAN_ROUTE,
                         "kind": "adhan",
                         "ts": _iso(fire),
                     }
@@ -301,7 +310,7 @@ def _wird_item(now: datetime) -> dict | None:
         "id": f"wird-{day.isoformat()}",
         "title": "ورد اليوم",
         "body": "وردك النهاردة جاهز — ٢٠ آية تبدأ بيها يومك",
-        "url": "#/quran",
+        "url": WIRD_ROUTE,
         "kind": "wird",
         "ts": _iso(fire),
     }
