@@ -162,6 +162,14 @@ def build_app(
 
     @web.middleware
     async def cors(request: web.Request, handler):
+        # /api/ai له CORS خاص به (نطاق المنصة وحده) فلا نضيف له «*» هنا
+        from bot.web.ai_assistant import AI_PATH
+
+        if request.path == AI_PATH:
+            try:
+                return await handler(request)
+            except web.HTTPException as exc:
+                return exc
         if request.method == "OPTIONS":
             return web.Response(status=204, headers=CORS_HEADERS)
         try:
@@ -284,6 +292,10 @@ def build_app(
         )
 
     app.router.add_post("/api/exam-results/import", import_results)
+
+    from bot.web.ai_assistant import add_ai_routes
+
+    add_ai_routes(app)
     return app
 
 

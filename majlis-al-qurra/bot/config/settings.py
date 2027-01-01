@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     ai_enabled: bool = True
     ai_daily_limit_per_user: int = 30
 
+    # ── Gemini (مساعد المنصة على الويب) ──
+    gemini_api_key: str = ""
+    google_api_key: str = ""
+    gemini_model: str = "gemini-2.0-flash"
+
     # ── Webhook ──
     webhook_enabled: bool = False
     webhook_base_url: str = ""
