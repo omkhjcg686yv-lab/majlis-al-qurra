@@ -33,9 +33,15 @@ SUBJECTS: dict[str, dict] = {
     "chemistry": {"name": "الكيمياء", "aliases": ["كيمياء", "كيميا", "chemistry"]},
     "biology": {"name": "الأحياء", "aliases": ["أحياء", "احياء", "بيولوجي", "biology"]},
     "science": {"name": "العلوم", "aliases": ["علوم", "science"]},
+    "programming": {
+        "name": "البرمجة",
+        "aliases": ["برمجة", "برمجه", "programming", "بايثون", "python", "كود", "coding"],
+    },
 }
 
-SUBJECT_ORDER: list[str] = ["arabic", "english", "math", "history", "physics", "chemistry", "biology", "science"]
+SUBJECT_ORDER: list[str] = [
+    "arabic", "english", "math", "history", "physics", "chemistry", "biology", "science", "programming",
+]
 
 DIFFICULTY_NAMES: dict[str, str] = {"easy": "سهل", "medium": "متوسط", "hard": "صعب"}
 DIFFICULTY_RANK: dict[str, int] = {"easy": 0, "medium": 1, "hard": 2}
@@ -322,6 +328,18 @@ def _label_has_ordinal(label: str | None, ordinal: int) -> bool:
     return bool(words & {_norm(_ORDINAL_M[ordinal]), _norm(_ORDINAL_F[ordinal])}) or str(ordinal) in words
 
 
+async def _claim_counts(session: AsyncSession, exam_ids: list[int]) -> dict[int, int]:
+    """عدد مرات استلام كل امتحان — أساس التوزيع العادل."""
+    if not exam_ids:
+        return {}
+    rows = await session.execute(
+        select(ExamClaim.exam_id, func.count(ExamClaim.id))
+        .where(ExamClaim.exam_id.in_(exam_ids))
+        .group_by(ExamClaim.exam_id)
+    )
+    return {exam_id: total for exam_id, total in rows.all()}
+
+
 async def pick_exam(session: AsyncSession, intent: ExamIntent) -> tuple[Exam | None, str | None]:
     """يختار امتحانًا مطابقًا، أو يرجع سبب عدم التوفّر."""
     if not intent.subject:
@@ -350,10 +368,17 @@ async def pick_exam(session: AsyncSession, intent: ExamIntent) -> tuple[Exam | N
             want = DIFFICULTY_RANK.get(intent.difficulty, 1)
             pool = sorted(pool, key=lambda e: (abs(DIFFICULTY_RANK.get(e.difficulty, 1) - want), e.sort_order))
             pool = pool[:1]
-    if intent.scope:
-        pool = sorted(pool, key=lambda e: (e.sort_order, e.id))
-    else:
-        pool = sorted(pool, key=lambda e: (SCOPE_RANK.get(e.scope, 9), e.sort_order, e.id))
+    # الأقل استلامًا أولًا: توزيع عادل بين الامتحانات، وبعدها ترتيب ثابت ومتوقّع
+    counts = await _claim_counts(session, [exam.id for exam in pool])
+    pool = sorted(
+        pool,
+        key=lambda e: (
+            counts.get(e.id, 0),
+            SCOPE_RANK.get(e.scope, 9),
+            e.sort_order,
+            e.slug,
+        ),
+    )
     return pool[0], None
 
 

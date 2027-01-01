@@ -155,3 +155,102 @@ async def test_deleted_exam_is_not_sent(session):
 def test_intent_dataclass_defaults():
     intent = ExamIntent(raw="test")
     assert intent.subject is None and intent.scope is None
+
+
+# ── التوزيع العادل + مادة البرمجة ────────────────────────────────────────────
+
+
+async def _three_arabic(session):
+    for index in range(3):
+        session.add(
+            Exam(
+                slug=f"arabic-pick-{index}",
+                subject="arabic",
+                title=f"امتحان عربي {index}",
+                url=f"https://example.org/ar-{index}.html",
+                scope="full",
+                scope_label="منهج كامل",
+                difficulty="medium",
+                questions=30,
+                marks=30,
+                minutes=90,
+                sort_order=10 + index,
+                is_active=True,
+            )
+        )
+    await session.commit()
+
+
+async def test_each_student_gets_a_different_exam(session):
+    await _three_arabic(session)
+    picked = []
+    for user_id in (501, 502, 503):
+        result = await exam_library.handle_request(session, user_id, "عايز امتحان عربي")
+        assert result["action"] == "sent"
+        picked.append(result["exam"].slug)
+        await session.commit()
+    assert len(set(picked)) == 3, picked
+
+
+async def test_least_claimed_wins_after_a_full_round(session):
+    await _three_arabic(session)
+    for user_id in (601, 602, 603):
+        await exam_library.handle_request(session, user_id, "عايز امتحان عربي")
+        await session.commit()
+
+    # نثبّت الاستلام على أول اتنين بس، فالتالت يبقى الأقل استلامًا
+    extra = Exam(
+        slug="arabic-extra",
+        subject="arabic",
+        title="امتحان إضافي",
+        url="https://example.org/extra.html",
+        scope="full",
+        scope_label="منهج كامل",
+        difficulty="medium",
+        questions=30,
+        marks=30,
+        minutes=90,
+        sort_order=5,
+        is_active=True,
+    )
+    session.add(extra)
+    await session.commit()
+
+    result = await exam_library.handle_request(session, 604, "عايز امتحان عربي")
+    assert result["exam"].slug == "arabic-extra"   # صفر استلام، رغم إن sort_order بتاعه أول
+
+
+async def test_tie_breaks_by_sort_order_then_slug(session):
+    await _three_arabic(session)
+    first = await exam_library.handle_request(session, 701, "عايز امتحان عربي")
+    assert first["exam"].slug == "arabic-pick-0"     # الكل صفر استلام → الأول بالترتيب
+
+
+@pytest.mark.parametrize("text", ["امتحان برمجة", "امتحان برمجه", "امتحان programming", "عايز امتحان بايثون"])
+def test_programming_requests_are_understood(text):
+    intent = parse_exam_request(text)
+    assert intent is not None
+    assert intent.subject == "programming"
+
+
+async def test_programming_exams_are_reachable(session):
+    session.add(
+        Exam(
+            slug="programming-1",
+            subject="programming",
+            title="امتحان البرمجة",
+            url="https://example.org/prog-1.html",
+            scope="full",
+            scope_label="منهج كامل",
+            difficulty="easy",
+            questions=30,
+            marks=30,
+            minutes=90,
+            sort_order=10,
+            is_active=True,
+        )
+    )
+    await session.commit()
+    result = await exam_library.handle_request(session, 801, "امتحان برمجة")
+    assert result["action"] == "sent"
+    assert result["exam"].subject == "programming"
