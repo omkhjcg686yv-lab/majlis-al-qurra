@@ -313,6 +313,52 @@ def _message_owner(message_id: int) -> int:
     return 0 if row is None else int(row[0])
 
 
+def _message_row(message_id: int) -> dict | None:
+    """صف الرسالة من قاعدة المجتمع (قراءة فقط): صاحبها وغرفتها وحالتها."""
+    conn = _community_connect()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, room, user_id, status FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        logger.debug("community message lookup failed", exc_info=True)
+        return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {"id": int(row[0]), "room": str(row[1]), "user_id": int(row[2]), "status": str(row[3])}
+
+
+def _delete_message_row(message_id: int) -> bool:
+    """حذف صف الرسالة نفسه من قاعدة المجتمع.
+
+    ده الاستثناء الوحيد المكتوب على ``community.db`` في الموديول، وبقرار صريح من
+    المالك: حذف رسالة لازم يشيلها من القاعدة، وإلا بتفضل ظاهرة لصاحبها في
+    ``list_messages`` (اللي بيسمح لصاحبها يشوف غير المرئي). الحذف صلب ومقصود.
+    """
+    path = default_db_path()
+    if not os.path.exists(path):
+        return False
+    try:
+        conn = sqlite3.connect(path, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error:
+        logger.exception("community write connection failed")
+        return False
+    try:
+        conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        logger.exception("community message delete failed id=%s", message_id)
+        return False
+    finally:
+        conn.close()
+
+
 def _message_room(message_id: int) -> str | None:
     """غرفة الرسالة إن كانت موجودة وظاهرة، وإلا None."""
     conn = _community_connect()
@@ -537,6 +583,46 @@ def build_extras_app(
         return _json(
             {"ok": True, "room": room, "replies": replies, "cursor": cursor}, 200, origin
         )
+
+    async def delete_message(request: web.Request) -> web.Response:
+        """حذف رسالة صاحبها: الرسالة + ردودها + تفاعلاتها."""
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        message_id = _int(request.match_info.get("message_id"))
+        if message_id <= 0:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        found = await asyncio.to_thread(_message_row, message_id)
+        if found is None or found["status"] == "deleted":
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        if found["user_id"] != int(user["id"]):
+            return _json({"ok": False, "error": "forbidden"}, 403, origin)
+
+        def work(conn: sqlite3.Connection):
+            replies = conn.execute(
+                "DELETE FROM replies WHERE message_id = ?", (message_id,)
+            ).rowcount
+            reactions = conn.execute(
+                "DELETE FROM reactions WHERE message_id = ?", (message_id,)
+            ).rowcount
+            return int(replies), int(reactions)
+
+        replies, reactions = await db.run(work)
+        removed = await asyncio.to_thread(_delete_message_row, message_id)
+        if not removed:
+            return _json({"ok": False, "error": "unavailable"}, 503, origin)
+        logger.info(
+            "community message deleted id=%s by user=%s replies=%s reactions=%s",
+            message_id,
+            user["id"],
+            replies,
+            reactions,
+        )
+        return _json({"ok": True, "deleted": True, "id": message_id}, 200, origin)
 
     async def delete_reply(request: web.Request) -> web.Response:
         """حذف ناعم: صاحب الرد أو صاحب الرسالة الأصلية، ويختفي من القراءة فورًا."""
@@ -948,6 +1034,7 @@ def build_extras_app(
 
     routes = [
         ("POST", "/messages/{message_id}/reply", add_reply),
+        ("POST", "/messages/{message_id}/delete", delete_message),
         ("POST", "/replies/{reply_id}/delete", delete_reply),
         ("GET", "/rooms/{room}/replies", list_replies),
         ("POST", "/messages/{message_id}/react", toggle_reaction),

@@ -446,3 +446,61 @@ async def test_admin_delete_reply(stores):
                 f"/admin/community/users/{author and 1}/delete", headers=_auth(ADMIN)
             )
         ).status == 404
+
+
+# ── حذف الرسائل ───────────────────────────────────────────────────────────
+
+async def test_message_delete_removes_message_replies_reactions(stores):
+    async with await _client(stores) as client:
+        owner = await _register(client, "عمر")
+        other = await _register(client, "سارة")
+        message_id = await _message(client, owner, "رسالة للاختبار")
+
+        # رد وتفاعل عليها
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "رد"},
+            headers=_auth(other),
+        )
+        assert resp.status == 201
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/react",
+            json={"emoji": "star"},
+            headers=_auth(other),
+        )
+        assert resp.status == 200
+
+        url = f"/api/community/messages/{message_id}/delete"
+
+        # بدون توكن / مش صاحبها / مش موجودة
+        assert (await client.post(url, headers=ORIGIN)).status == 401
+        resp = await client.post(url, headers=_auth(other))
+        assert resp.status == 403
+        assert (await resp.json())["error"] == "forbidden"
+        assert (
+            await client.post("/api/community/messages/99999/delete", headers=_auth(owner))
+        ).status == 404
+
+        # صاحبها: الحذف
+        resp = await client.post(url, headers=_auth(owner))
+        assert resp.status == 200
+        assert (await resp.json())["deleted"] is True
+
+        # الرسالة اختفت
+        body = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert all(m["id"] != message_id for m in body["messages"])
+
+        # الردود والتفاعلات اختفت معاها
+        replies = await (
+            await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        ).json()
+        assert replies["replies"] == []
+        reactions = await (
+            await client.get("/api/community/rooms/general/reactions", headers=ORIGIN)
+        ).json()
+        assert all(item["message_id"] != message_id for item in reactions["reactions"])
+
+        # حذف تاني: 404
+        assert (await client.post(url, headers=_auth(owner))).status == 404
