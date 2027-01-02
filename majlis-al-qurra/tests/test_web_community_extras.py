@@ -318,6 +318,76 @@ async def test_khatma_done_and_certificate(stores):
         assert state["taken"][0]["done"] is True
 
 
+async def test_khatma_certificate_month_history(stores):
+    async with await _client(stores) as client:
+        reg = await (
+            await client.post("/api/community/register", json={"name": "عمر"}, headers=ORIGIN)
+        ).json()
+        token, user_id = reg["token"], reg["user"]["id"]
+        other = await _register(client, "سارة")
+
+        past = "1448-06"  # شهر فات — مش الشهر الحالي
+
+        def seed(conn):
+            conn.execute(
+                "INSERT INTO khatma (juz, month, user_id, taken_at, done, done_at)"
+                " VALUES (?, ?, ?, ?, 1, ?)",
+                (7, past, user_id, "2026-11-20T21:00:00+02:00", "2026-11-21T06:00:00+02:00"),
+            )
+
+        await stores[1].run(seed)
+
+        # الشهر الحالي مفيهوش حاجة
+        resp = await client.get("/api/community/khatma/certificate", headers=_auth(token))
+        assert resp.status == 404
+
+        # شهادة الشهر اللي فات متاحة
+        resp = await client.get(
+            f"/api/community/khatma/certificate?month={past}", headers=_auth(token)
+        )
+        assert resp.status == 200, await resp.text()
+        cert = await resp.json()
+        assert cert["month"] == past and cert["juz"] == 7 and cert["done_count"] == 1
+        assert cert["done_at"] == "2026-11-21T06:00:00+02:00"
+        assert cert["name"] == "عمر"
+
+        # شهر مفيهوش حاجة
+        resp = await client.get(
+            "/api/community/khatma/certificate?month=1447-01", headers=_auth(token)
+        )
+        assert resp.status == 404
+
+        # صيغة شهر غلط
+        for bad in ("1448-13", "1448-1", "abc", "1448/06"):
+            resp = await client.get(
+                f"/api/community/khatma/certificate?month={bad}", headers=_auth(token)
+            )
+            assert resp.status == 400, bad
+            assert (await resp.json())["error"] == "invalid_month"
+
+        # حد تاني بيطلب نفس الشهر: ٤٠٤ مش ٤٠٣ — ما يعرفش إن حد تاني خلّص
+        resp = await client.get(
+            f"/api/community/khatma/certificate?month={past}", headers=_auth(other)
+        )
+        assert resp.status == 404
+
+        # قايمة شهور المستخدم
+        resp = await client.get("/api/community/khatma/months", headers=ORIGIN)
+        assert resp.status == 401
+        resp = await client.get("/api/community/khatma/months", headers=_auth(token))
+        assert resp.status == 200
+        assert (await resp.json())["months"] == [
+            {
+                "month": past,
+                "done_count": 1,
+                "last_juz": 7,
+                "last_done_at": "2026-11-21T06:00:00+02:00",
+            }
+        ]
+        resp = await client.get("/api/community/khatma/months", headers=_auth(other))
+        assert (await resp.json())["months"] == []
+
+
 def test_hijri_month_matches_platform_calendar():
     from datetime import datetime
 

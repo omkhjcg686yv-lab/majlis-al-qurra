@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -38,6 +39,7 @@ REPLY_MAX = 300
 CLIENT_ID_MAX = 64
 ROOM_MAX = 32
 EMOJIS = ("heart", "dua", "star")
+MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")  # صيغة شهر الختمة 1448-09
 
 PRESENCE_WINDOW = 70          # ثانية: من عدّى عليه أقل من كده يُعدّ حاضرًا
 PRESENCE_MAX_USERS = 100
@@ -1004,7 +1006,13 @@ def build_extras_app(
         user = await _me(request)
         if user is None:
             return _json({"ok": False, "error": "unauthorized"}, 401, origin)
-        month = await asyncio.to_thread(current_khatma_month)
+        asked = _text(request.query.get("month"), 7)
+        if asked:
+            if not MONTH_RE.match(asked):
+                return _json({"ok": False, "error": "invalid_month"}, 400, origin)
+            month = asked
+        else:
+            month = await asyncio.to_thread(current_khatma_month)
 
         def work(conn: sqlite3.Connection):
             row = conn.execute(
@@ -1032,6 +1040,37 @@ def build_extras_app(
             200,
             origin,
         )
+
+    async def khatma_months(request: web.Request) -> web.Response:
+        """شهور المستخدم اللي فيها أجزاء مخلَّصة — عشان الشهادة تفضل متاحة بعد القلبة."""
+        origin = request.headers.get("Origin")
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+
+        def work(conn: sqlite3.Connection):
+            rows = conn.execute(
+                "SELECT month, juz, done_at FROM khatma"
+                " WHERE user_id = ? AND done = 1"
+                " ORDER BY month DESC, done_at DESC",
+                (user["id"],),
+            ).fetchall()
+            months: dict[str, dict] = {}
+            for row in rows:
+                item = months.get(row["month"])
+                if item is None:
+                    item = {
+                        "month": row["month"],
+                        "done_count": 0,
+                        "last_juz": int(row["juz"]),
+                        "last_done_at": row["done_at"] or "",
+                    }
+                    months[row["month"]] = item
+                item["done_count"] += 1
+            return list(months.values())
+
+        months = await db.run(work)
+        return _json({"ok": True, "months": months}, 200, origin)
 
     # ── إشراف المالك (ضيّق بالقصد) ────────────────────────────────────────
     # مسار إشراف واحد فقط: حذف رد. لا حذف مستخدمين ولا تعديل منشورات.
@@ -1101,6 +1140,7 @@ def build_extras_app(
         ("POST", "/khatma/done", mark_khatma_done),
         ("POST", "/khatma/release", release_khatma),
         ("GET", "/khatma/certificate", khatma_certificate),
+        ("GET", "/khatma/months", khatma_months),
     ]
     seen: set[str] = set()
     for method, path, handler in routes:
