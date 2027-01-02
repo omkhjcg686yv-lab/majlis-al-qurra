@@ -170,6 +170,7 @@
 | `POST /admin/community/messages/{message_id}/delete` | حذف أي رسالة (صلب، مع ردودها وتفاعلاتها) | `Bearer <read_token>` |
 
 | `POST /admin/community/users/{user_id}/delete` | حذف حساب وكل أثره (صلب) | `Bearer <read_token>` |
+| `GET /admin/community/stats` | أعداد سريعة (مفيش بيانات شخصية) | `Bearer <read_token>` |
 
 نفس شكل الردود والأخطاء اللي فوق. **مفيش تعديل منشورات — مقصود.**
 
@@ -188,6 +189,14 @@
 - الحساب مش موجود (أو اتحذف قبل كده) → `404 not_found`، مش `403` — نفس أسلوب الشهادة.
 - **مش بيمسح محتوى حد تاني**: رسايل وردود وتعليقات غير صاحب الحساب زي ما هي.
 - توكن مستخدم عادي أو مفيش توكن → `401 unauthorized`.
+
+**الأعداد (`GET /admin/community/stats`)**
+
+```json
+{"ok": true, "users": 12, "messages": 34, "posts": 8, "replies": 21, "reactions": 57, "khatma_taken": 6, "khatma_done": 3, "month": "1448-07"}
+```
+
+`messages` و`posts` و`replies` بيعدّوا **الظاهر بس** (المحذوف مش داخل)، و`khatma_*` للشهر الحالي. مفيش أي بيانات شخصية في الرد.
 
 ---
 
@@ -465,6 +474,7 @@
 | POST | `/admin/community/replies/{reply_id}/delete` | `read_token` | إشراف: حذف رد |
 | POST | `/admin/community/messages/{message_id}/delete` | `read_token` | إشراف: حذف رسالة |
 | POST | `/admin/community/users/{user_id}/delete` | `read_token` | إشراف: حذف حساب وكل أثره |
+| GET | `/admin/community/stats` | `read_token` | إشراف: أعداد (مستخدمين/رسايل/ردود/ختمة) |
 
 كل مسار ليه `OPTIONS` بيرجع `204` بترويسات CORS.
 

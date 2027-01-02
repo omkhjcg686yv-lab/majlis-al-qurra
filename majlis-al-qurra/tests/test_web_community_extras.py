@@ -462,6 +462,25 @@ async def test_admin_delete_user_removes_everything(stores):
         assert (await client.get("/api/community/me", headers=_auth(o_tok))).status == 200
 
 
+async def test_admin_stats_needs_secret_and_counts(stores):
+    async with await _client(stores) as client:
+        token = await _register(client, "عمر")
+        await _message(client, token)
+        await client.post("/api/community/khatma/take", json={"juz": 4}, headers=_auth(token))
+
+        assert (await client.get("/admin/community/stats", headers=ORIGIN)).status == 401
+        assert (await client.get("/admin/community/stats", headers=_auth(token))).status == 401
+
+        resp = await client.get("/admin/community/stats", headers=_auth(ADMIN))
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["ok"] is True
+        assert body["users"] == 1 and body["messages"] == 1
+        assert body["khatma_taken"] == 1 and body["khatma_done"] == 0
+        assert body["month"].count("-") == 1
+        assert "replies" in body and "posts" in body
+
+
 async def test_replies_tail_and_before_paging(stores):
     async with await _client(stores) as client:
         token = await _register(client, "عمر")

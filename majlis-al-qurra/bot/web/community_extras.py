@@ -1242,6 +1242,56 @@ def build_extras_app(
         logger.info("admin deleted community reply id=%s", reply_id)
         return _json({"ok": True, "id": reply_id, "deleted": True}, 200, origin)
 
+    async def admin_stats(request: web.Request) -> web.Response:
+        """إشراف المالك: أعداد سريعة. بسرّ القراءة، ومفيش أي بيانات شخصية."""
+        origin = request.headers.get("Origin")
+        supplied = _viewer(request)
+        if not admin_token or not supplied or not secrets.compare_digest(supplied, admin_token):
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+
+        def community_counts():
+            conn = _community_connect()
+            if conn is None:
+                return {}
+            try:
+                return {
+                    "users": int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]),
+                    "messages": int(conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE status = 'visible'"
+                    ).fetchone()[0]),
+                    "posts": int(conn.execute(
+                        "SELECT COUNT(*) FROM posts WHERE status = 'visible'"
+                    ).fetchone()[0]),
+                }
+            except sqlite3.Error:
+                logger.debug("community stats failed", exc_info=True)
+                return {}
+            finally:
+                conn.close()
+
+        month = await asyncio.to_thread(current_khatma_month)
+
+        def extras_counts(conn: sqlite3.Connection):
+            return {
+                "replies": int(conn.execute(
+                    "SELECT COUNT(*) FROM replies WHERE status = 'visible'"
+                ).fetchone()[0]),
+                "reactions": int(conn.execute(
+                    "SELECT COUNT(*) FROM reactions WHERE active = 1"
+                ).fetchone()[0]),
+                "khatma_taken": int(conn.execute(
+                    "SELECT COUNT(*) FROM khatma WHERE month = ?", (month,)
+                ).fetchone()[0]),
+                "khatma_done": int(conn.execute(
+                    "SELECT COUNT(*) FROM khatma WHERE month = ? AND done = 1", (month,)
+                ).fetchone()[0]),
+            }
+
+        payload = await asyncio.to_thread(community_counts)
+        payload.update(await db.run(extras_counts))
+        payload.update({"ok": True, "month": month})
+        return _json(payload, 200, origin)
+
     async def admin_delete_user(request: web.Request) -> web.Response:
         """إشراف المالك: حذف حساب وكل أثره. بسرّ القراءة، مش بتوكن المستخدم."""
         origin = request.headers.get("Origin")
@@ -1320,6 +1370,9 @@ def build_extras_app(
     admin_msg_path = "/admin/community/messages/{message_id}/delete"
     app.router.add_route("OPTIONS", admin_msg_path, preflight)
     app.router.add_route("POST", admin_msg_path, admin_delete_message)
+    stats_path = "/admin/community/stats"
+    app.router.add_route("OPTIONS", stats_path, preflight)
+    app.router.add_route("GET", stats_path, admin_stats)
     admin_user_path = "/admin/community/users/{user_id}/delete"
     app.router.add_route("OPTIONS", admin_user_path, preflight)
     app.router.add_route("POST", admin_user_path, admin_delete_user)

@@ -126,3 +126,5 @@ python -m pytest -q
 - `python -m bot.cli backup` للنسخ الاحتياطي (SQLite ينسخ عبر sqlite3 backup API إلى `data/backups/`). مع PostgreSQL يتطلب `pg_dump` متاحًا على الخادم.
 - قسم «النظام» في لوحة المالك يعرض حالة القاعدة وعدد المستخدمين وسجل التدقيق ويسمح بإنشاء نسخة احتياطية.
 - المهام الخلفية (التنبيهات كل 60 ثانية، البث كل 5 ثوانٍ) تعمل داخل العملية نفسها — لا حاجة لـ cron أو خدمات خارجية.
+
+**أعداد المجالس:** `GET /admin/community/stats` بسرّ القراءة (`Authorization: Bearer <read_token>`) بيرجّع `{"ok":true,"users":N,"messages":N,"posts":N,"replies":N,"reactions":N,"khatma_taken":N,"khatma_done":N,"month":"1448-07"}` — عدد الحسابات الحقيقي من غير أي بيانات شخصية.
