@@ -27,7 +27,9 @@ async def _client(stores, with_extras: bool = True) -> TestClient:
     community_store, extras_store = stores
     app = community.build_community_app(store=community_store, admin_token=ADMIN)
     if with_extras:
-        community_extras.add_community_extras_routes(app, store=extras_store)
+        community_extras.add_community_extras_routes(
+            app, store=extras_store, admin_token=ADMIN
+        )
     return TestClient(TestServer(app))
 
 
@@ -399,3 +401,48 @@ async def test_reply_delete_by_author(stores):
             await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
         ).json()
         assert body["replies"] == []
+
+
+# ── إشراف المالك: حذف رد بسرّ القراءة ─────────────────────────────────────
+
+async def test_admin_delete_reply(stores):
+    async with await _client(stores) as client:
+        author = await _register(client, "سارة")
+        owner = await _register(client, "عمر")
+        message_id = await _message(client, owner)
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "رد"},
+            headers=_auth(author),
+        )
+        reply_id = (await resp.json())["reply"]["id"]
+        admin_url = f"/admin/community/replies/{reply_id}/delete"
+
+        # بدون توكن / توكن مستخدم عادي / توكن غلط
+        assert (await client.post(admin_url, headers=ORIGIN)).status == 401
+        assert (await client.post(admin_url, headers=_auth(author))).status == 401
+        assert (
+            await client.post(
+                admin_url, headers={**ORIGIN, "Authorization": "Bearer wrong-admin"}
+            )
+        ).status == 401
+
+        # سرّ القراءة نفسه
+        resp = await client.post(admin_url, headers=_auth(ADMIN))
+        assert resp.status == 200
+        assert (await resp.json())["deleted"] is True
+
+        body = await (
+            await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        ).json()
+        assert body["replies"] == []
+
+        # مش موجود بعد الحذف
+        assert (await client.post(admin_url, headers=_auth(ADMIN))).status == 404
+
+        # ومفيش مسار إشراف تاني لحذف مستخدمين
+        assert (
+            await client.post(
+                f"/admin/community/users/{author and 1}/delete", headers=_auth(ADMIN)
+            )
+        ).status == 404

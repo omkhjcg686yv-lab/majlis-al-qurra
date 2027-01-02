@@ -390,7 +390,7 @@ def build_app(
     try:
         from bot.web.community_extras import add_community_extras_routes
 
-        add_community_extras_routes(app)
+        add_community_extras_routes(app, admin_token=read_token)
     except Exception:  # noqa: BLE001 - ميزة إضافية لا تُسقط خدمة قائمة
         logger.exception("community extras module failed to register")
     add_push_routes(app, admin_token=read_token)

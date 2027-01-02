@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -427,6 +428,7 @@ def _my_reactions(conn: sqlite3.Connection, message_id: int, user_id: int) -> li
 def build_extras_app(
     app: web.Application | None = None,
     store: ExtrasStore | None = None,
+    admin_token: str = "",
 ) -> web.Application:
     app = app if app is not None else web.Application(client_max_size=MAX_BODY)
     db = store if store is not None else ExtrasStore()
@@ -914,6 +916,33 @@ def build_extras_app(
             origin,
         )
 
+    # ── إشراف المالك (ضيّق بالقصد) ────────────────────────────────────────
+    # مسار إشراف واحد فقط: حذف رد. لا حذف مستخدمين ولا تعديل منشورات.
+    # المصادقة بسرّ القراءة نفسه (read_token) اللي بيستخدمه /review.
+
+    async def admin_delete_reply(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        supplied = _viewer(request)
+        if not admin_token or not supplied or not secrets.compare_digest(supplied, admin_token):
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        reply_id = _int(request.match_info.get("reply_id"))
+        if reply_id <= 0:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        row = await db.run(
+            lambda conn: conn.execute(
+                "SELECT id, status FROM replies WHERE id = ?", (reply_id,)
+            ).fetchone()
+        )
+        if row is None or row["status"] != "visible":
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        await db.run(
+            lambda conn: conn.execute(
+                "UPDATE replies SET status = 'deleted' WHERE id = ?", (reply_id,)
+            )
+        )
+        logger.info("admin deleted community reply id=%s", reply_id)
+        return _json({"ok": True, "id": reply_id, "deleted": True}, 200, origin)
+
     async def preflight(request: web.Request) -> web.Response:
         return _json({}, 204, request.headers.get("Origin"))
 
@@ -938,12 +967,18 @@ def build_extras_app(
             seen.add(full)
             app.router.add_route("OPTIONS", full, preflight)
         app.router.add_route(method, full, handler)
+
+    # مسار الإشراف برّه بادئة المجتمع، بمسار كامل وميثود واحدة
+    admin_path = "/admin/community/replies/{reply_id}/delete"
+    app.router.add_route("OPTIONS", admin_path, preflight)
+    app.router.add_route("POST", admin_path, admin_delete_reply)
     return app
 
 
 def add_community_extras_routes(
     app: web.Application,
     store: ExtrasStore | None = None,
+    admin_token: str = "",
 ) -> None:
     """يركّب ردود المجالس وتفاعلاته وحضوره على تطبيق الويب القائم."""
-    build_extras_app(app, store=store)
+    build_extras_app(app, store=store, admin_token=admin_token)
