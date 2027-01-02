@@ -18,7 +18,7 @@ import logging
 import os
 import secrets
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import web
@@ -177,48 +177,79 @@ def _int(value, default: int = 0) -> int:
         return default
 
 
-# ── التقويم الهجري (حساب جدولي) ──────────────────────────────────────────
+# ── التقويم الهجري (أم القرى) ─────────────────────────────────────────────
+#
+# الجدول مولّد من ICU (``islamic-umalqura``) — نفس المصدر اللي متصفح المنصة
+# بيحسب بيه التاريخ اللي المستخدم شايفه، فشهر الختمة واللي على الشاشة بيتفقوا.
+#
+# كل رقم في ``HIJRI_MONTH_MASKS`` = سنة هجرية واحدة: ١٢ بت، البت الأعلى محرم،
+# 1 = الشهر ٣٠ يوم و 0 = ٢٩ يوم. ``HIJRI_BASE`` = أول يوم في الجدول.
+#
+# التوليد والتوسيع: ``node scripts/gen_hijri_table.mjs 1440 1470``
+# (السكربت بيتحقق من الجدول ضد ICU يوم بيوم قبل ما يطبعه).
 
-def _julian_day(year: int, month: int, day: int) -> int:
-    if month <= 2:
-        year -= 1
-        month += 12
-    a = year // 100
-    b = 2 - a + a // 4
-    return int(365.25 * (year + 4716)) + int(30.6001 * (month + 1)) + day + b - 1524
+HIJRI_BASE = date(2018, 9, 11)  # ١ محرم ١٤٤٠
+HIJRI_FIRST_YEAR = 1440
+HIJRI_MONTH_MASKS: tuple[int, ...] = (
+    1492, 2778, 1370, 2731, 1429, 1865, 1892,
+    2986, 1461, 694, 2646, 3661, 2853, 2898,
+    2922, 1453, 686, 2351, 1175, 1611, 1701,
+    1708, 2774, 1373, 1181, 2637,
+)
+HIJRI_LAST_YEAR = HIJRI_FIRST_YEAR + len(HIJRI_MONTH_MASKS) - 1
+
+_hijri_range_warned = False
 
 
-# ⚠️ معايرة تحتاج مراجعة: التقويم الجدولي متأخر يومًا عن التقويم المعتمد في
-# واجهة المنصة، فنزحزح التاريخ يومًا ليطابق اللي المستخدم شايفه
-# (٢٤ رجب ١٤٤٨ = 2027-01-02 على المنصة، والجدولي يقول ٢٣).
-# **راجع الرقم ده عند حدود رمضان (٨/٩ فبراير ٢٠٢٧)**: أسوأ حالة لو غلط إن
-# الختمة تلف يوم بدري أو يوم متأخر — مفيش ضياع بيانات. تقدر تغيّره من غير كود
-# عبر متغير البيئة KHATMA_HIJRI_OFFSET_DAYS (0 لو رجعت للجدولي الصافي).
-HIJRI_OFFSET_DAYS = int(os.getenv("KHATMA_HIJRI_OFFSET_DAYS", "1") or 1)
+def _warn_hijri_range(moment: datetime) -> None:
+    """تحذير واحد (مش مع كل طلب) إن التاريخ خرج برّه الجدول المولّد."""
+    global _hijri_range_warned
+    if _hijri_range_warned:
+        return
+    _hijri_range_warned = True
+    logger.error(
+        "hijri date %s خارج جدول أم القرى المولّد (%s–%s هـ): الختمة مثبّتة على آخر شهر"
+        " مغطّى لحد ما الجدول يتولّد من جديد — node scripts/gen_hijri_table.mjs 1440 %s",
+        moment.date(),
+        HIJRI_FIRST_YEAR,
+        HIJRI_LAST_YEAR,
+        HIJRI_LAST_YEAR + 6,
+    )
 
 
-def hijri_ymd(moment: datetime | None = None) -> tuple[int, int, int]:
-    """(سنة، شهر، يوم) هجري بالخوارزمية الجدولية (الكويتية).
+def _hijri_month_len(mask: int, month: int) -> int:
+    return 30 if (mask >> (12 - month)) & 1 else 29
 
-    الشهر الناتج هو الأساس لحساب الختمة؛ الفرق عن الرؤية قد يكون يومًا،
-    فالختمة بتتفتح شهرًا كاملًا فالفارق مايغيّرش حساب الشهر نفسه.
+
+def hijri_ymd(moment: datetime | None = None) -> tuple[int, int, int] | None:
+    """(سنة، شهر، يوم) هجري من جدول أم القرى، أو ``None`` لو برّه المدى المغطّى.
+
+    مفيش تخمين: التاريخ اللي برّه الجدول بيرجّع ``None`` وبيسجّل تحذير واضح.
     """
     moment = moment or datetime.now(_tz())
-    moment = moment + timedelta(days=HIJRI_OFFSET_DAYS)
-    l = _julian_day(moment.year, moment.month, moment.day) - 1948440 + 10632
-    n = (l - 1) // 10631
-    l = l - 10631 * n + 354
-    j = ((10985 - l) // 5316) * ((50 * l) // 17719) + (l // 5670) * ((43 * l) // 15238)
-    l = l - ((30 - j) // 15) * ((17719 * j) // 50) - (j // 16) * ((15238 * j) // 43) + 29
-    month = (24 * l) // 709
-    day = l - (709 * month) // 24
-    year = 30 * n + j - 30
-    return year, month, day
+    delta = (moment.date() - HIJRI_BASE).days
+    if delta < 0:
+        _warn_hijri_range(moment)
+        return None
+    for index, mask in enumerate(HIJRI_MONTH_MASKS):
+        if delta < sum(_hijri_month_len(mask, m) for m in range(1, 13)):
+            for month in range(1, 13):
+                length = _hijri_month_len(mask, month)
+                if delta < length:
+                    return HIJRI_FIRST_YEAR + index, month, delta + 1
+                delta -= length
+            return None
+        delta -= sum(_hijri_month_len(mask, m) for m in range(1, 13))
+    _warn_hijri_range(moment)
+    return None
 
 
 def current_khatma_month(moment: datetime | None = None) -> str:
     """الشهر الهجري الحالي بصيغة ``1448-09`` (الشهر اللي بتتحسب فيه الختمة)."""
-    year, month, _day = hijri_ymd(moment)
+    ymd = hijri_ymd(moment)
+    if ymd is None:
+        return f"{HIJRI_LAST_YEAR:04d}-12"
+    year, month, _day = ymd
     return f"{year:04d}-{month:02d}"
 
 

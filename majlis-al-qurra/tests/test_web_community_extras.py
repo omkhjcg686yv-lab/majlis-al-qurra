@@ -325,6 +325,41 @@ def test_hijri_month_matches_platform_calendar():
     assert community_extras.current_khatma_month(datetime(2027, 2, 8, 12, 0)) == "1448-09"
 
 
+def test_hijri_table_known_dates():
+    from datetime import datetime
+
+    cases = {
+        (2027, 1, 9): (1448, 8, 1),    # ١ شعبان
+        (2027, 2, 7): (1448, 8, 30),   # ٣٠ شعبان — آخر يوم قبل رمضان
+        (2027, 2, 8): (1448, 9, 1),    # ١ رمضان
+        (2027, 3, 9): (1448, 10, 1),   # ١ شوال (رمضان ٢٩ يوم)
+        (2018, 9, 11): (1440, 1, 1),   # أول يوم في الجدول
+    }
+    for gregorian, expected in cases.items():
+        assert community_extras.hijri_ymd(datetime(*gregorian, 12, 0)) == expected
+
+
+def test_khatma_month_flips_on_ramadan_first_day():
+    from datetime import datetime
+
+    # الشهر ٩ يبدأ ٨ فبراير ٢٠٢٧ بالظبط — مش ٧ فبراير
+    assert community_extras.current_khatma_month(datetime(2027, 2, 7, 23, 59)) == "1448-08"
+    assert community_extras.current_khatma_month(datetime(2027, 2, 8, 0, 1)) == "1448-09"
+    # آخر يوم في الجدول
+    assert community_extras.current_khatma_month(datetime(2043, 12, 2, 12, 0)) == "1465-12"
+
+
+def test_hijri_out_of_range_returns_none_and_clamps():
+    from datetime import datetime
+
+    assert community_extras.hijri_ymd(datetime(2018, 9, 10, 12, 0)) is None
+    assert community_extras.hijri_ymd(datetime(2043, 12, 3, 12, 0)) is None
+    assert (
+        community_extras.current_khatma_month(datetime(2043, 12, 3, 12, 0))
+        == f"{community_extras.HIJRI_LAST_YEAR:04d}-12"
+    )
+
+
 # ── حذف الردود ────────────────────────────────────────────────────────────
 
 async def test_reply_delete_permissions_and_visibility(stores):
