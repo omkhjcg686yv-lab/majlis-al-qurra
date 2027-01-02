@@ -388,6 +388,80 @@ async def test_khatma_certificate_month_history(stores):
         assert (await resp.json())["months"] == []
 
 
+async def test_admin_delete_user_removes_everything(stores):
+    async with await _client(stores) as client:
+        reg_v = await (
+            await client.post("/api/community/register", json={"name": "ضحية"}, headers=ORIGIN)
+        ).json()
+        reg_o = await (
+            await client.post("/api/community/register", json={"name": "آخر"}, headers=ORIGIN)
+        ).json()
+        v_tok, v_id = reg_v["token"], reg_v["user"]["id"]
+        o_tok, o_id = reg_o["token"], reg_o["user"]["id"]
+
+        v_msg = await _message(client, v_tok, "رسالة الضحية")
+        o_msg = await _message(client, o_tok, "رسالة الآخر")
+
+        # رد الضحية على رسالة الآخر، ورد الآخر على رسالة الضحية
+        await client.post(
+            f"/api/community/messages/{o_msg}/reply", json={"text": "رد الضحية"}, headers=_auth(v_tok)
+        )
+        await client.post(
+            f"/api/community/messages/{v_msg}/reply", json={"text": "رد الآخر"}, headers=_auth(o_tok)
+        )
+        # تفاعل الضحية على رسالة الآخر، وتفاعل الآخر على رسالة الضحية
+        await client.post(
+            f"/api/community/messages/{o_msg}/react", json={"emoji": "heart"}, headers=_auth(v_tok)
+        )
+        await client.post(
+            f"/api/community/messages/{v_msg}/react", json={"emoji": "dua"}, headers=_auth(o_tok)
+        )
+        # الضحية حاجز جزء في الختمة
+        assert (
+            await client.post("/api/community/khatma/take", json={"juz": 9}, headers=_auth(v_tok))
+        ).status == 200
+
+        # توكن مستخدم عادي مش إشراف
+        resp = await client.post(
+            f"/admin/community/users/{v_id}/delete", headers=_auth(o_tok)
+        )
+        assert resp.status == 401
+        resp = await client.post(f"/admin/community/users/{v_id}/delete", headers=ORIGIN)
+        assert resp.status == 401
+
+        resp = await client.post(f"/admin/community/users/{v_id}/delete", headers=_auth(ADMIN))
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["deleted"] is True and body["id"] == v_id
+        assert body["messages"] == 1 and body["users_left"] == 1
+
+        # رسايله وردوده وتفاعلاته وحجزه راحوا
+        room = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert [m["id"] for m in room["messages"]] == [o_msg]
+        replies = await (
+            await client.get("/api/community/rooms/general/replies?tail=1&limit=100", headers=ORIGIN)
+        ).json()
+        assert replies["replies"] == []
+        reactions = await (
+            await client.get("/api/community/rooms/general/reactions?tail=1&limit=100", headers=ORIGIN)
+        ).json()
+        assert reactions["changed"] == []
+        state = await (await client.get("/api/community/khatma", headers=ORIGIN)).json()
+        assert state["taken"] == []
+
+        # توكنه بطل
+        assert (await client.get("/api/community/me", headers=_auth(v_tok))).status == 401
+
+        # تاني مرة: ٤٠٤ مش ٤٠٣
+        resp = await client.post(f"/admin/community/users/{v_id}/delete", headers=_auth(ADMIN))
+        assert resp.status == 404
+
+        # والآخر زي ما هو
+        assert (await client.get("/api/community/me", headers=_auth(o_tok))).status == 200
+
+
 async def test_replies_tail_and_before_paging(stores):
     async with await _client(stores) as client:
         token = await _register(client, "عمر")
@@ -607,12 +681,11 @@ async def test_admin_delete_reply(stores):
         # مش موجود بعد الحذف
         assert (await client.post(admin_url, headers=_auth(ADMIN))).status == 404
 
-        # ومفيش مسار إشراف تاني لحذف مستخدمين
+        # حذف المستخدمين بقى مسار إشراف بسرّ القراءة (قرار المالك) — بيتغطّى في
+        # test_admin_delete_user_removes_everything، وهنا بس نتأكد إنه مقفول بغير السرّ
         assert (
-            await client.post(
-                f"/admin/community/users/{author and 1}/delete", headers=_auth(ADMIN)
-            )
-        ).status == 404
+            await client.post("/admin/community/users/1/delete", headers=ORIGIN)
+        ).status == 401
 
 
 # ── حذف الرسائل ───────────────────────────────────────────────────────────

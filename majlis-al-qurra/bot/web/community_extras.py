@@ -409,6 +409,53 @@ def _message_room(message_id: int) -> str | None:
     return None if row is None else str(row[0])
 
 
+def _delete_user_everywhere(user_id: int) -> dict | None:
+    """حذف مستخدم وكل أثره من القاعدتين. ``None`` لو المستخدم مش موجود.
+
+    بيتشال: الحساب والتوكن وكود الاسترجاع (في ``users``)، رسايله ومنشوراته
+    وتعليقاته وإعجاباته وبلاغاته، وكل ردوده وتفاعلاته وحضوره وحجوزات الختمة.
+    وبيتشال معاهم كل رد وتفاعل **على** رسايله — رسالة من غير صاحبها معلّقة.
+    """
+    path = default_db_path()
+    if not os.path.exists(path):
+        return None
+    conn = sqlite3.connect(path, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+            return None
+        message_ids = [row[0] for row in conn.execute(
+            "SELECT id FROM messages WHERE user_id = ?", (user_id,)
+        ).fetchall()]
+        post_ids = [row[0] for row in conn.execute(
+            "SELECT id FROM posts WHERE user_id = ?", (user_id,)
+        ).fetchall()]
+        conn.execute("DELETE FROM message_reports WHERE message_id IN"
+                     " (SELECT id FROM messages WHERE user_id = ?)", (user_id,))
+        conn.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM comments WHERE post_id IN"
+                     " (SELECT id FROM posts WHERE user_id = ?)", (user_id,))
+        conn.execute("DELETE FROM likes WHERE post_id IN"
+                     " (SELECT id FROM posts WHERE user_id = ?)", (user_id,))
+        conn.execute("DELETE FROM reports WHERE post_id IN"
+                     " (SELECT id FROM posts WHERE user_id = ?)", (user_id,))
+        conn.execute("DELETE FROM comments WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM likes WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM reports WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM message_reports WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM posts WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()
+        left = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        return {"message_ids": message_ids, "post_ids": post_ids, "users_left": left}
+    except sqlite3.Error:
+        logger.exception("community user delete failed id=%s", user_id)
+        conn.rollback()
+        return None
+    finally:
+        conn.close()
+
+
 # ── التخزين ───────────────────────────────────────────────────────────────
 
 def default_extras_db_path() -> str:
@@ -1195,6 +1242,50 @@ def build_extras_app(
         logger.info("admin deleted community reply id=%s", reply_id)
         return _json({"ok": True, "id": reply_id, "deleted": True}, 200, origin)
 
+    async def admin_delete_user(request: web.Request) -> web.Response:
+        """إشراف المالك: حذف حساب وكل أثره. بسرّ القراءة، مش بتوكن المستخدم."""
+        origin = request.headers.get("Origin")
+        supplied = _viewer(request)
+        if not admin_token or not supplied or not secrets.compare_digest(supplied, admin_token):
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        user_id = _int(request.match_info.get("user_id"))
+        if user_id <= 0:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        found = await asyncio.to_thread(_delete_user_everywhere, user_id)
+        if found is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        message_ids = found["message_ids"]
+
+        def work(conn: sqlite3.Connection):
+            marks = ",".join("?" for _ in message_ids)
+            if message_ids:
+                conn.execute(f"DELETE FROM replies WHERE message_id IN ({marks})", message_ids)
+                conn.execute(f"DELETE FROM reactions WHERE message_id IN ({marks})", message_ids)
+            conn.execute("DELETE FROM replies WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM reactions WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM presence WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM khatma WHERE user_id = ?", (user_id,))
+
+        await db.run(work)
+        logger.info(
+            "admin deleted community user id=%s messages=%s posts=%s",
+            user_id,
+            len(message_ids),
+            len(found["post_ids"]),
+        )
+        return _json(
+            {
+                "ok": True,
+                "deleted": True,
+                "id": user_id,
+                "messages": len(message_ids),
+                "posts": len(found["post_ids"]),
+                "users_left": found["users_left"],
+            },
+            200,
+            origin,
+        )
+
     async def preflight(request: web.Request) -> web.Response:
         return _json({}, 204, request.headers.get("Origin"))
 
@@ -1229,6 +1320,9 @@ def build_extras_app(
     admin_msg_path = "/admin/community/messages/{message_id}/delete"
     app.router.add_route("OPTIONS", admin_msg_path, preflight)
     app.router.add_route("POST", admin_msg_path, admin_delete_message)
+    admin_user_path = "/admin/community/users/{user_id}/delete"
+    app.router.add_route("OPTIONS", admin_user_path, preflight)
+    app.router.add_route("POST", admin_user_path, admin_delete_user)
     return app
 
 
