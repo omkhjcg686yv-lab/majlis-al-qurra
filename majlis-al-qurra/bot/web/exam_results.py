@@ -385,6 +385,14 @@ def build_app(
     add_ai_routes(app)
     add_events_routes(app, store=results)
     add_community_routes(app, admin_token=read_token)
+    # وحدة المجالس الإضافية (ردود/تفاعلات/حضور): تسجيلها اختياري، وفشلها لا يوقف
+    # الخدمة ولا البوت — الروتس الجديدة ترجع 404 والواجهة تقفل الميزات.
+    try:
+        from bot.web.community_extras import add_community_extras_routes
+
+        add_community_extras_routes(app)
+    except Exception:  # noqa: BLE001 - ميزة إضافية لا تُسقط خدمة قائمة
+        logger.exception("community extras module failed to register")
     add_push_routes(app, admin_token=read_token)
     return app
 

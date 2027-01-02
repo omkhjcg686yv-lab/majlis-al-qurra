@@ -1,0 +1,901 @@
+"""المجالس — وحدة إضافية: ردود على الرسايل، تفاعلات، وحضور.
+
+موديول مستقل بجانب ``community.py``، بلا أي تعديل على راوت أو جدول قائم:
+
+- التخزين في ملف SQLite منفصل داخل ``/data`` (``community_extras.db``)،
+  فيبقى بعد كل إعادة نشر ولا يلمس ``community.db``.
+- أسماء أصحاب الردود والتفاعلات تُقرأ من قاعدة المجتمع بالقراءة فقط.
+- تسجيله في ``build_app`` داخل ``try/except``: لو وقع لأي سبب، البوت والخدمة
+  يقوموا عادي، والروتس الجديدة ترجع 404، والواجهة تقفل الميزات وتشتغل زي دلوقتي.
+
+القراءة عامة (بدون توكن)، والكتابة تحتاج توكن الحساب القائم، والأخطاء كلها
+بجسم ``{"ok": false, "error": "..."}`` وبالحالات 400/401/404/429.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from aiohttp import web
+
+from bot.web.community import (
+    COMMUNITY_PREFIX,
+    PLATFORM_ORIGIN,
+    ROOM_IDS,
+    default_db_path,
+    hash_token,
+)
+from bot.web.exam_results import RateLimiter
+
+logger = logging.getLogger(__name__)
+
+REPLY_MAX = 300
+CLIENT_ID_MAX = 64
+ROOM_MAX = 32
+EMOJIS = ("heart", "dua", "star")
+
+PRESENCE_WINDOW = 70          # ثانية: من عدّى عليه أقل من كده يُعدّ حاضرًا
+PRESENCE_MAX_USERS = 100
+
+KHATMA_JUZ = 30               # أجزاء القرآن
+KHATMA_RAMADAN = 9            # الشهر الهجري اللي بتتحسب فيه الختمة
+
+# (عدد الطلبات، النافذة بالثواني)
+REPLY_LIMIT = (4, 60)
+REACT_LIMIT = (30, 60)
+PRESENCE_LIMIT = (6, 60)
+KHATMA_LIMIT = (10, 60)
+READ_LIMIT = (600, 60)
+IP_LIMIT = (300, 60)
+
+PAGE_DEFAULT = 30
+PAGE_MAX = 100
+
+MAX_BODY = 64 * 1024
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS replies (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL,
+    room       TEXT NOT NULL,
+    user_id    INTEGER NOT NULL,
+    text       TEXT NOT NULL,
+    client_id  TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'visible'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS replies_client ON replies (user_id, client_id)
+    WHERE client_id <> '';
+CREATE INDEX IF NOT EXISTS replies_room ON replies (room, id);
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    room       TEXT NOT NULL,
+    emoji      TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS reactions_room ON reactions (room, seq);
+CREATE TABLE IF NOT EXISTS presence (
+    room      TEXT NOT NULL,
+    user_id   INTEGER NOT NULL,
+    last_seen TEXT NOT NULL,
+    PRIMARY KEY (room, user_id)
+);
+CREATE TABLE IF NOT EXISTS khatma (
+    juz       INTEGER NOT NULL,
+    month     TEXT NOT NULL,
+    user_id   INTEGER NOT NULL,
+    taken_at  TEXT NOT NULL,
+    done      INTEGER NOT NULL DEFAULT 0,
+    done_at   TEXT,
+    PRIMARY KEY (juz, month)
+);
+CREATE INDEX IF NOT EXISTS khatma_month ON khatma (month, user_id);
+CREATE TABLE IF NOT EXISTS counters (
+    name  TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+"""
+
+
+# ── أدوات صغيرة (نفس عُرف community.py) ───────────────────────────────────
+
+def _cors_headers(origin: str | None) -> dict[str, str]:
+    if origin != PLATFORM_ORIGIN:
+        return {}
+    return {
+        "Access-Control-Allow-Origin": PLATFORM_ORIGIN,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        "Access-Control-Max-Age": "86400",
+        "Vary": "Origin",
+    }
+
+
+def _json(payload: dict, status: int = 200, origin: str | None = None) -> web.Response:
+    return web.json_response(payload, status=status, headers=_cors_headers(origin))
+
+
+def _tz(tz_name: str = "Africa/Cairo") -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("Africa/Cairo")
+
+
+def _stamp(tz_name: str = "Africa/Cairo") -> str:
+    return datetime.now(_tz(tz_name)).isoformat(timespec="seconds")
+
+
+def _cutoff(seconds: int, tz_name: str = "Africa/Cairo") -> str:
+    return (datetime.now(_tz(tz_name)) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _text(value, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def _multi_text(value, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    lines = [" ".join(line.split()) for line in value.replace("\r\n", "\n").split("\n")]
+    return "\n".join([line for line in lines if line]).strip()[:limit]
+
+
+def _viewer(request: web.Request) -> str:
+    header = request.headers.get("Authorization", "")
+    if not header.lower().startswith("bearer "):
+        return ""
+    token = header[7:].strip()
+    if not token or len(token) > 128:
+        return ""
+    return token
+
+
+def _peer(request: web.Request) -> str:
+    return (
+        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or request.remote
+        or "unknown"
+    )
+
+
+def _int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# ── التقويم الهجري (حساب جدولي) ──────────────────────────────────────────
+
+def _julian_day(year: int, month: int, day: int) -> int:
+    if month <= 2:
+        year -= 1
+        month += 12
+    a = year // 100
+    b = 2 - a + a // 4
+    return int(365.25 * (year + 4716)) + int(30.6001 * (month + 1)) + day + b - 1524
+
+
+# ⚠️ معايرة تحتاج مراجعة: التقويم الجدولي متأخر يومًا عن التقويم المعتمد في
+# واجهة المنصة، فنزحزح التاريخ يومًا ليطابق اللي المستخدم شايفه
+# (٢٤ رجب ١٤٤٨ = 2027-01-02 على المنصة، والجدولي يقول ٢٣).
+# **راجع الرقم ده عند حدود رمضان (٨/٩ فبراير ٢٠٢٧)**: أسوأ حالة لو غلط إن
+# الختمة تلف يوم بدري أو يوم متأخر — مفيش ضياع بيانات. تقدر تغيّره من غير كود
+# عبر متغير البيئة KHATMA_HIJRI_OFFSET_DAYS (0 لو رجعت للجدولي الصافي).
+HIJRI_OFFSET_DAYS = int(os.getenv("KHATMA_HIJRI_OFFSET_DAYS", "1") or 1)
+
+
+def hijri_ymd(moment: datetime | None = None) -> tuple[int, int, int]:
+    """(سنة، شهر، يوم) هجري بالخوارزمية الجدولية (الكويتية).
+
+    الشهر الناتج هو الأساس لحساب الختمة؛ الفرق عن الرؤية قد يكون يومًا،
+    فالختمة بتتفتح شهرًا كاملًا فالفارق مايغيّرش حساب الشهر نفسه.
+    """
+    moment = moment or datetime.now(_tz())
+    moment = moment + timedelta(days=HIJRI_OFFSET_DAYS)
+    l = _julian_day(moment.year, moment.month, moment.day) - 1948440 + 10632
+    n = (l - 1) // 10631
+    l = l - 10631 * n + 354
+    j = ((10985 - l) // 5316) * ((50 * l) // 17719) + (l // 5670) * ((43 * l) // 15238)
+    l = l - ((30 - j) // 15) * ((17719 * j) // 50) - (j // 16) * ((15238 * j) // 43) + 29
+    month = (24 * l) // 709
+    day = l - (709 * month) // 24
+    year = 30 * n + j - 30
+    return year, month, day
+
+
+def current_khatma_month(moment: datetime | None = None) -> str:
+    """الشهر الهجري الحالي بصيغة ``1448-09`` (الشهر اللي بتتحسب فيه الختمة)."""
+    year, month, _day = hijri_ymd(moment)
+    return f"{year:04d}-{month:02d}"
+
+
+# ── قراءة قاعدة المجتمع (بلا كتابة) ───────────────────────────────────────
+
+def _community_connect():
+    """اتصال بقاعدة المجتمع للقراءة فقط.
+
+    ``mode=ro`` هو الأصل. قاعدة المجتمع تعمل بـWAL، وسطر التحقق من الحساب قد
+    يحتاج في بعض الأنظمة صلاحية على ملف ``-shm``؛ لو رفض SQLite الاتصال
+    للقراءة فقط نرجع لاتصال عادي لا يُنفّذ عليه إلا ``SELECT``.
+    """
+    path = default_db_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        logger.debug("read-only connection refused, falling back to select-only", exc_info=True)
+        try:
+            return sqlite3.connect(path, timeout=2.0)
+        except sqlite3.Error:
+            return None
+
+
+def _user_by_token(token: str) -> dict | None:
+    if not token:
+        return None
+    conn = _community_connect()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, name, avatar_v, (avatar IS NOT NULL) FROM users WHERE token_hash = ?",
+            (hash_token(token),),
+        ).fetchone()
+    except sqlite3.Error:
+        logger.debug("community token lookup failed", exc_info=True)
+        return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {
+        "id": int(row[0]),
+        "name": row[1],
+        "avatar": f"{COMMUNITY_PREFIX}/users/{row[0]}/avatar?v={row[2]}" if row[3] else "",
+    }
+
+
+def _authors_for(user_ids) -> dict[int, dict]:
+    unique = sorted({int(uid) for uid in user_ids if uid})
+    out: dict[int, dict] = {uid: {"id": uid, "name": "عضو", "avatar": ""} for uid in unique}
+    if not unique:
+        return out
+    conn = _community_connect()
+    if conn is None:
+        return out
+    try:
+        marks = ",".join("?" for _ in unique)
+        rows = conn.execute(
+            f"SELECT id, name, avatar_v, (avatar IS NOT NULL) FROM users WHERE id IN ({marks})",
+            unique,
+        ).fetchall()
+        for row in rows:
+            out[int(row[0])] = {
+                "id": int(row[0]),
+                "name": row[1],
+                "avatar": (
+                    f"{COMMUNITY_PREFIX}/users/{row[0]}/avatar?v={row[2]}" if row[3] else ""
+                ),
+            }
+    except sqlite3.Error:
+        logger.debug("community authors lookup failed", exc_info=True)
+    finally:
+        conn.close()
+    return out
+
+
+def _message_room(message_id: int) -> str | None:
+    """غرفة الرسالة إن كانت موجودة وظاهرة، وإلا None."""
+    conn = _community_connect()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT room FROM messages WHERE id = ? AND status = 'visible'", (message_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        logger.debug("community message lookup failed", exc_info=True)
+        return None
+    finally:
+        conn.close()
+    return None if row is None else str(row[0])
+
+
+# ── التخزين ───────────────────────────────────────────────────────────────
+
+def default_extras_db_path() -> str:
+    """ملف الوحدة الإضافية: بجانب community.db (أي /data في الإنتاج)."""
+    override = os.environ.get("COMMUNITY_EXTRAS_DB_PATH", "").strip()
+    if override:
+        return override
+    base = default_db_path()
+    parent = os.path.dirname(os.path.abspath(base)) or "."
+    return os.path.join(parent, "community_extras.db")
+
+
+class ExtrasStore:
+    """SQLite صغيرة مستقلة: اتصال لكل عملية داخل خيط، وقفل واحد للكتابة."""
+
+    def __init__(self, path: str | None = None) -> None:
+        self.path = path or default_extras_db_path()
+        self._lock = asyncio.Lock()
+        self._ready = False
+
+    def _connect(self) -> sqlite3.Connection:
+        parent = os.path.dirname(os.path.abspath(self.path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _schema(self, conn: sqlite3.Connection) -> None:
+        if not self._ready:
+            conn.executescript(SCHEMA)
+            self._ready = True
+
+    async def run(self, work):
+        async with self._lock:
+            def call():
+                conn = self._connect()
+                try:
+                    self._schema(conn)
+                    with conn:
+                        return work(conn)
+                finally:
+                    conn.close()
+
+            return await asyncio.to_thread(call)
+
+
+def _next_seq(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM counters WHERE name = 'seq'").fetchone()
+    if row is None:
+        conn.execute("INSERT INTO counters (name, value) VALUES ('seq', 1)")
+        return 1
+    value = int(row[0]) + 1
+    conn.execute("UPDATE counters SET value = ? WHERE name = 'seq'", (value,))
+    return value
+
+
+def _reply_dict(row: sqlite3.Row, author: dict, viewer_id: int) -> dict:
+    return {
+        "id": int(row["id"]),
+        "message_id": int(row["message_id"]),
+        "room": row["room"],
+        "text": row["text"],
+        "created_at": row["created_at"],
+        "author": author,
+        "mine": int(row["user_id"]) == viewer_id,
+    }
+
+
+def _reaction_counts(conn: sqlite3.Connection, message_id: int) -> dict:
+    counts = {emoji: 0 for emoji in EMOJIS}
+    for row in conn.execute(
+        "SELECT emoji, COUNT(*) AS n FROM reactions WHERE message_id = ? AND active = 1"
+        " GROUP BY emoji",
+        (message_id,),
+    ).fetchall():
+        if row["emoji"] in counts:
+            counts[row["emoji"]] = int(row["n"])
+    return counts
+
+
+def _my_reactions(conn: sqlite3.Connection, message_id: int, user_id: int) -> list[str]:
+    return [
+        row["emoji"]
+        for row in conn.execute(
+            "SELECT emoji FROM reactions WHERE message_id = ? AND user_id = ? AND active = 1",
+            (message_id, user_id),
+        ).fetchall()
+    ]
+
+
+# ── التطبيق ───────────────────────────────────────────────────────────────
+
+def build_extras_app(
+    app: web.Application | None = None,
+    store: ExtrasStore | None = None,
+) -> web.Application:
+    app = app if app is not None else web.Application(client_max_size=MAX_BODY)
+    db = store if store is not None else ExtrasStore()
+
+    ip_limiter = RateLimiter(*IP_LIMIT)
+    reply_limiter = RateLimiter(*REPLY_LIMIT)
+    react_limiter = RateLimiter(*REACT_LIMIT)
+    presence_limiter = RateLimiter(*PRESENCE_LIMIT)
+    read_limiter = RateLimiter(*READ_LIMIT)
+
+    async def _body(request: web.Request, origin: str | None):
+        if request.content_length and request.content_length > MAX_BODY:
+            return None, _json({"ok": False, "error": "too_large"}, 413, origin)
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001 - جسم مشوّه يعني طلب مرفوض
+            return None, _json({"ok": False, "error": "invalid"}, 400, origin)
+        if not isinstance(payload, dict):
+            return None, _json({"ok": False, "error": "invalid"}, 400, origin)
+        return payload, None
+
+    async def _me(request: web.Request):
+        token = _viewer(request)
+        if not token:
+            return None
+        return await asyncio.to_thread(_user_by_token, token)
+
+    def _guard(request: web.Request, origin: str | None):
+        if not ip_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+        return None
+
+    # ── الردود ────────────────────────────────────────────────────────────
+
+    async def add_reply(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        message_id = _int(request.match_info.get("message_id"))
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        room = _text(payload.get("room"), ROOM_MAX)
+        if room and room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        text = _multi_text(payload.get("text"), REPLY_MAX)
+        if not text:
+            return _json({"ok": False, "error": "empty"}, 400, origin)
+        client_id = _text(payload.get("client_id"), CLIENT_ID_MAX)
+        if not reply_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        parent_room = await asyncio.to_thread(_message_room, message_id)
+        if parent_room is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        room = room or parent_room
+        stamp = _stamp()
+
+        def work(conn: sqlite3.Connection):
+            if client_id:
+                existing = conn.execute(
+                    "SELECT * FROM replies WHERE user_id = ? AND client_id = ?",
+                    (user["id"], client_id),
+                ).fetchone()
+                if existing is not None:
+                    return existing, False
+            cur = conn.execute(
+                "INSERT INTO replies (message_id, room, user_id, text, client_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (message_id, room, user["id"], text, client_id, stamp),
+            )
+            row = conn.execute(
+                "SELECT * FROM replies WHERE id = ?", (int(cur.lastrowid),)
+            ).fetchone()
+            return row, True
+
+        row, created = await db.run(work)
+        reply = _reply_dict(row, user, int(user["id"]))
+        return _json({"ok": True, "reply": reply}, 201 if created else 200, origin)
+
+    async def list_replies(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        room = request.match_info.get("room", "")
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        if not read_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+        since = max(0, _int(request.query.get("after") or request.query.get("since")))
+        limit = max(1, min(_int(request.query.get("limit"), PAGE_DEFAULT), PAGE_MAX))
+        rows = await db.run(
+            lambda conn: conn.execute(
+                "SELECT * FROM replies WHERE room = ? AND id > ? AND status = 'visible'"
+                " ORDER BY id ASC LIMIT ?",
+                (room, since, limit),
+            ).fetchall()
+        )
+        authors = await asyncio.to_thread(_authors_for, [row["user_id"] for row in rows])
+        replies = [
+            _reply_dict(row, authors.get(int(row["user_id"]), {"id": int(row["user_id"]), "name": "عضو", "avatar": ""}), 0)
+            for row in rows
+        ]
+        cursor = int(rows[-1]["id"]) if rows else since
+        return _json(
+            {"ok": True, "room": room, "replies": replies, "cursor": cursor}, 200, origin
+        )
+
+    # ── التفاعلات ─────────────────────────────────────────────────────────
+
+    async def toggle_reaction(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        message_id = _int(request.match_info.get("message_id"))
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        emoji = str(payload.get("emoji") or "").strip().lower()
+        if emoji not in EMOJIS:
+            return _json({"ok": False, "error": "invalid_emoji"}, 400, origin)
+        if not react_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        room = await asyncio.to_thread(_message_room, message_id)
+        if room is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        stamp = _stamp()
+
+        def work(conn: sqlite3.Connection):
+            existing = conn.execute(
+                "SELECT emoji, active FROM reactions WHERE message_id = ? AND user_id = ?",
+                (message_id, user["id"]),
+            ).fetchone()
+            seq = _next_seq(conn)
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO reactions (message_id, user_id, room, emoji, seq, active, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    (message_id, user["id"], room, emoji, seq, stamp),
+                )
+            elif existing["emoji"] == emoji:
+                conn.execute(
+                    "UPDATE reactions SET active = ?, seq = ? WHERE message_id = ? AND user_id = ?",
+                    (0 if existing["active"] else 1, seq, message_id, user["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE reactions SET emoji = ?, active = 1, seq = ?"
+                    " WHERE message_id = ? AND user_id = ?",
+                    (emoji, seq, message_id, user["id"]),
+                )
+            return _reaction_counts(conn, message_id), _my_reactions(conn, message_id, user["id"])
+
+        counts, mine = await db.run(work)
+        return _json({"ok": True, "counts": counts, "mine": mine}, 200, origin)
+
+    async def list_reactions(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        room = request.match_info.get("room", "")
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        if not read_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+        since = max(0, _int(request.query.get("after") or request.query.get("since")))
+        limit = max(1, min(_int(request.query.get("limit"), PAGE_DEFAULT), PAGE_MAX))
+
+        def work(conn: sqlite3.Connection):
+            changed_rows = conn.execute(
+                "SELECT message_id, MAX(seq) AS s FROM reactions WHERE room = ? AND seq > ?"
+                " GROUP BY message_id ORDER BY s ASC LIMIT ?",
+                (room, since, limit),
+            ).fetchall()
+            ids = [int(row["message_id"]) for row in changed_rows]
+            cursor = since
+            if changed_rows:
+                cursor = max(int(row["s"]) for row in changed_rows)
+            items: list[dict] = []
+            if ids:
+                marks = ",".join("?" for _ in ids)
+                for row in conn.execute(
+                    "SELECT message_id, emoji, COUNT(*) AS n FROM reactions"
+                    f" WHERE message_id IN ({marks}) AND active = 1 GROUP BY message_id, emoji",
+                    ids,
+                ).fetchall():
+                    items.append(
+                        {
+                            "message_id": int(row["message_id"]),
+                            "emoji": row["emoji"],
+                            "count": int(row["n"]),
+                        }
+                    )
+            return items, ids, cursor
+
+        items, ids, cursor = await db.run(work)
+        return _json(
+            {
+                "ok": True,
+                "room": room,
+                "reactions": items,
+                "changed": ids,
+                "cursor": cursor,
+            },
+            200,
+            origin,
+        )
+
+    # ── الحضور ────────────────────────────────────────────────────────────
+
+    async def beat_presence(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        room = _text(payload.get("room"), ROOM_MAX) or "general"
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        if not presence_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        stamp = _stamp()
+        cutoff = _cutoff(PRESENCE_WINDOW)
+
+        def work(conn: sqlite3.Connection):
+            conn.execute(
+                "INSERT INTO presence (room, user_id, last_seen) VALUES (?, ?, ?)"
+                " ON CONFLICT(room, user_id) DO UPDATE SET last_seen = excluded.last_seen",
+                (room, user["id"], stamp),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM presence WHERE room = ? AND last_seen >= ?",
+                (room, cutoff),
+            ).fetchone()
+            return int(row["n"])
+
+        count = await db.run(work)
+        return _json({"ok": True, "count": count}, 200, origin)
+
+    async def list_presence(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        room = _text(request.query.get("room"), ROOM_MAX) or "general"
+        if room not in ROOM_IDS:
+            return _json({"ok": False, "error": "unknown_room"}, 404, origin)
+        if not read_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+        cutoff = _cutoff(PRESENCE_WINDOW)
+
+        rows = await db.run(
+            lambda conn: conn.execute(
+                "SELECT user_id, last_seen FROM presence WHERE room = ? AND last_seen >= ?"
+                " ORDER BY last_seen DESC LIMIT ?",
+                (room, cutoff, PRESENCE_MAX_USERS),
+            ).fetchall()
+        )
+        authors = await asyncio.to_thread(_authors_for, [row["user_id"] for row in rows])
+        users = [
+            {
+                "id": int(row["user_id"]),
+                "name": authors.get(int(row["user_id"]), {}).get("name", "عضو"),
+            }
+            for row in rows
+        ]
+        return _json({"ok": True, "count": len(users), "users": users}, 200, origin)
+
+    # ── ختمة المنصة ───────────────────────────────────────────────────────
+
+    khatma_limiter = RateLimiter(*KHATMA_LIMIT)
+
+    def _khatma_state(conn: sqlite3.Connection, month: str):
+        rows = conn.execute(
+            "SELECT juz, user_id, taken_at, done, done_at FROM khatma WHERE month = ?"
+            " ORDER BY juz ASC",
+            (month,),
+        ).fetchall()
+        return rows
+
+    async def get_khatma(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        if not read_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "busy"}, 429, origin)
+        month = await asyncio.to_thread(current_khatma_month)
+        rows = await db.run(lambda conn: _khatma_state(conn, month))
+        authors = await asyncio.to_thread(_authors_for, [row["user_id"] for row in rows])
+        taken = [
+            {
+                "juz": int(row["juz"]),
+                "user": authors.get(
+                    int(row["user_id"]), {"id": int(row["user_id"]), "name": "عضو", "avatar": ""}
+                ),
+                "done": bool(row["done"]),
+                "done_at": row["done_at"] or "",
+            }
+            for row in rows
+        ]
+        done_count = sum(1 for row in rows if row["done"])
+        return _json(
+            {
+                "ok": True,
+                "total": KHATMA_JUZ,
+                "taken": taken,
+                "done_count": done_count,
+                "month": month,
+            },
+            200,
+            origin,
+        )
+
+    async def take_khatma(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        juz = _int(payload.get("juz"))
+        if not 1 <= juz <= KHATMA_JUZ:
+            return _json({"ok": False, "error": "invalid_juz"}, 400, origin)
+        if not khatma_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        month = await asyncio.to_thread(current_khatma_month)
+        stamp = _stamp()
+
+        def work(conn: sqlite3.Connection) -> bool:
+            # جملة واحدة: القيد UNIQUE(juz, month) هو الحكم، ومفيش قراية-ثم-كتابة.
+            # لو الجزء محجوز لحد تاني، شرط WHERE بيمنع التحديث و rowcount = 0.
+            cur = conn.execute(
+                "INSERT INTO khatma (juz, month, user_id, taken_at, done, done_at)"
+                " VALUES (?, ?, ?, ?, 0, NULL)"
+                " ON CONFLICT(juz, month) DO UPDATE SET"
+                "   user_id = excluded.user_id, taken_at = excluded.taken_at,"
+                "   done = 0, done_at = NULL"
+                " WHERE khatma.user_id = excluded.user_id",
+                (juz, month, user["id"], stamp),
+            )
+            if cur.rowcount == 0:
+                return False
+            # حجز واحد لكل مستخدم: الجزء الجديد يلغي حجزه السابق في نفس الشهر
+            conn.execute(
+                "DELETE FROM khatma WHERE month = ? AND user_id = ? AND juz <> ?",
+                (month, user["id"], juz),
+            )
+            return True
+
+        taken = await db.run(work)
+        if not taken:
+            return _json({"ok": False, "error": "taken"}, 409, origin)
+        return _json({"ok": True, "juz": juz, "month": month}, 200, origin)
+
+    async def mark_khatma_done(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        juz = _int(payload.get("juz"))
+        if not 1 <= juz <= KHATMA_JUZ:
+            return _json({"ok": False, "error": "invalid_juz"}, 400, origin)
+        if not khatma_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        month = await asyncio.to_thread(current_khatma_month)
+        stamp = _stamp()
+
+        changed = await db.run(
+            lambda conn: conn.execute(
+                "UPDATE khatma SET done = 1, done_at = ?"
+                " WHERE juz = ? AND month = ? AND user_id = ?",
+                (stamp, juz, month, user["id"]),
+            ).rowcount
+        )
+        if not changed:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        return _json(
+            {"ok": True, "juz": juz, "month": month, "done": True, "done_at": stamp}, 200, origin
+        )
+
+    async def release_khatma(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        juz = _int(payload.get("juz"))
+        if not 1 <= juz <= KHATMA_JUZ:
+            return _json({"ok": False, "error": "invalid_juz"}, 400, origin)
+        if not khatma_limiter.allow(f"u{user['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        month = await asyncio.to_thread(current_khatma_month)
+
+        removed = await db.run(
+            lambda conn: conn.execute(
+                "DELETE FROM khatma WHERE juz = ? AND month = ? AND user_id = ?",
+                (juz, month, user["id"]),
+            ).rowcount
+        )
+        if not removed:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        return _json({"ok": True, "juz": juz, "month": month, "released": True}, 200, origin)
+
+    async def khatma_certificate(request: web.Request) -> web.Response:
+        origin = request.headers.get("Origin")
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        month = await asyncio.to_thread(current_khatma_month)
+
+        def work(conn: sqlite3.Connection):
+            row = conn.execute(
+                "SELECT juz, done_at FROM khatma WHERE month = ? AND user_id = ? AND done = 1"
+                " ORDER BY done_at DESC LIMIT 1",
+                (month, user["id"]),
+            ).fetchone()
+            total = conn.execute(
+                "SELECT COUNT(*) AS n FROM khatma WHERE month = ? AND done = 1", (month,)
+            ).fetchone()
+            return row, int(total["n"])
+
+        row, done_count = await db.run(work)
+        if row is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        return _json(
+            {
+                "ok": True,
+                "name": user["name"],
+                "juz": int(row["juz"]),
+                "month": month,
+                "done_count": done_count,
+                "done_at": row["done_at"] or "",
+            },
+            200,
+            origin,
+        )
+
+    async def preflight(request: web.Request) -> web.Response:
+        return _json({}, 204, request.headers.get("Origin"))
+
+    routes = [
+        ("POST", "/messages/{message_id}/reply", add_reply),
+        ("GET", "/rooms/{room}/replies", list_replies),
+        ("POST", "/messages/{message_id}/react", toggle_reaction),
+        ("GET", "/rooms/{room}/reactions", list_reactions),
+        ("POST", "/presence", beat_presence),
+        ("GET", "/presence", list_presence),
+        ("GET", "/khatma", get_khatma),
+        ("POST", "/khatma/take", take_khatma),
+        ("POST", "/khatma/done", mark_khatma_done),
+        ("POST", "/khatma/release", release_khatma),
+        ("GET", "/khatma/certificate", khatma_certificate),
+    ]
+    seen: set[str] = set()
+    for method, path, handler in routes:
+        full = COMMUNITY_PREFIX + path
+        if full not in seen:
+            seen.add(full)
+            app.router.add_route("OPTIONS", full, preflight)
+        app.router.add_route(method, full, handler)
+    return app
+
+
+def add_community_extras_routes(
+    app: web.Application,
+    store: ExtrasStore | None = None,
+) -> None:
+    """يركّب ردود المجالس وتفاعلاته وحضوره على تطبيق الويب القائم."""
+    build_extras_app(app, store=store)

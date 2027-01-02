@@ -1,0 +1,323 @@
+"""المجالس الإضافية: ردود بتوكن، تفاعلات بتبديل، حضور، وقراءة عامة."""
+from __future__ import annotations
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from bot.web import community, community_extras
+
+ORIGIN = {"Origin": community.PLATFORM_ORIGIN}
+FOREIGN = {"Origin": "https://example.com"}
+ADMIN = "secret-admin-token"
+
+
+@pytest.fixture
+def stores(tmp_path, monkeypatch):
+    community_path = tmp_path / "community.db"
+    extras_path = tmp_path / "community_extras.db"
+    monkeypatch.setenv("COMMUNITY_DB_PATH", str(community_path))
+    monkeypatch.setenv("COMMUNITY_EXTRAS_DB_PATH", str(extras_path))
+    return (
+        community.CommunityStore(str(community_path)),
+        community_extras.ExtrasStore(str(extras_path)),
+    )
+
+
+async def _client(stores, with_extras: bool = True) -> TestClient:
+    community_store, extras_store = stores
+    app = community.build_community_app(store=community_store, admin_token=ADMIN)
+    if with_extras:
+        community_extras.add_community_extras_routes(app, store=extras_store)
+    return TestClient(TestServer(app))
+
+
+def _auth(token: str) -> dict:
+    return {**ORIGIN, "Authorization": f"Bearer {token}"}
+
+
+async def _register(client, name: str = "عمر") -> str:
+    resp = await client.post("/api/community/register", json={"name": name}, headers=ORIGIN)
+    assert resp.status == 201, await resp.text()
+    return (await resp.json())["token"]
+
+
+async def _message(client, token: str, text: str = "السلام عليكم") -> int:
+    resp = await client.post(
+        "/api/community/rooms/general/messages", json={"text": text}, headers=_auth(token)
+    )
+    assert resp.status == 201, await resp.text()
+    return (await resp.json())["message"]["id"]
+
+
+# ── الفشل الآمن: من غير تسجيل الموديول ────────────────────────────────────
+
+async def test_routes_are_404_when_module_not_registered(stores):
+    async with await _client(stores, with_extras=False) as client:
+        resp = await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        assert resp.status == 404
+        resp = await client.get("/api/community/presence", headers=ORIGIN)
+        assert resp.status == 404
+        # الميزات القائمة زي ما هي
+        resp = await client.get("/api/community/rooms", headers=ORIGIN)
+        assert resp.status == 200
+
+
+# ── الردود ────────────────────────────────────────────────────────────────
+
+async def test_reply_needs_token_and_valid_message(stores):
+    async with await _client(stores) as client:
+        token = await _register(client)
+        message_id = await _message(client, token)
+
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "وعليكم"},
+            headers=ORIGIN,
+        )
+        assert resp.status == 401
+
+        resp = await client.post(
+            "/api/community/messages/9999/reply", json={"text": "وعليكم"}, headers=_auth(token)
+        )
+        assert resp.status == 404
+        assert (await resp.json())["error"] == "not_found"
+
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "   "},
+            headers=_auth(token),
+        )
+        assert resp.status == 400
+        assert (await resp.json())["error"] == "empty"
+
+
+async def test_reply_created_listed_and_idempotent(stores):
+    async with await _client(stores) as client:
+        token = await _register(client, "سارة")
+        message_id = await _message(client, token)
+
+        payload = {"text": "وعليكم السلام", "client_id": "abc-1"}
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply", json=payload, headers=_auth(token)
+        )
+        assert resp.status == 201, await resp.text()
+        reply = (await resp.json())["reply"]
+        assert reply["message_id"] == message_id and reply["room"] == "general"
+        assert reply["author"]["name"] == "سارة" and reply["mine"] is True
+        assert reply["created_at"].startswith("20")
+
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply", json=payload, headers=_auth(token)
+        )
+        assert resp.status == 200
+        assert (await resp.json())["reply"]["id"] == reply["id"]
+
+        resp = await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["ok"] is True and len(body["replies"]) == 1
+        assert body["cursor"] == reply["id"]
+        assert body["replies"][0]["mine"] is False
+
+        resp = await client.get(
+            f"/api/community/rooms/general/replies?since={body['cursor']}", headers=ORIGIN
+        )
+        assert (await resp.json())["replies"] == []
+
+
+# ── التفاعلات ─────────────────────────────────────────────────────────────
+
+async def test_reaction_toggles_and_counts(stores):
+    async with await _client(stores) as client:
+        token = await _register(client)
+        message_id = await _message(client, token)
+        url = f"/api/community/messages/{message_id}/react"
+
+        resp = await client.post(url, json={"emoji": "heart"}, headers=ORIGIN)
+        assert resp.status == 401
+
+        resp = await client.post(url, json={"emoji": "angry"}, headers=_auth(token))
+        assert resp.status == 400
+        assert (await resp.json())["error"] == "invalid_emoji"
+
+        resp = await client.post(url, json={"emoji": "heart"}, headers=_auth(token))
+        body = await resp.json()
+        assert body["counts"] == {"heart": 1, "dua": 0, "star": 0}
+        assert body["mine"] == ["heart"]
+
+        resp = await client.post(url, json={"emoji": "heart"}, headers=_auth(token))
+        body = await resp.json()
+        assert body["counts"] == {"heart": 0, "dua": 0, "star": 0}
+        assert body["mine"] == []
+
+        resp = await client.post(url, json={"emoji": "dua"}, headers=_auth(token))
+        body = await resp.json()
+        assert body["counts"] == {"heart": 0, "dua": 1, "star": 0}
+        assert body["mine"] == ["dua"]
+
+        resp = await client.get("/api/community/rooms/general/reactions", headers=ORIGIN)
+        body = await resp.json()
+        assert body["ok"] is True
+        assert body["changed"] == [message_id]
+        assert {"message_id": message_id, "emoji": "dua", "count": 1} in body["reactions"]
+        assert body["cursor"] > 0
+
+        resp = await client.get(
+            f"/api/community/rooms/general/reactions?since={body['cursor']}", headers=ORIGIN
+        )
+        assert (await resp.json())["changed"] == []
+
+
+async def test_reaction_on_missing_message_is_404(stores):
+    async with await _client(stores) as client:
+        token = await _register(client)
+        resp = await client.post(
+            "/api/community/messages/424242/react", json={"emoji": "star"}, headers=_auth(token)
+        )
+        assert resp.status == 404
+
+
+# ── الحضور ────────────────────────────────────────────────────────────────
+
+async def test_presence_beat_and_count(stores):
+    async with await _client(stores) as client:
+        first = await _register(client, "عمر")
+        second = await _register(client, "سارة")
+
+        resp = await client.post(
+            "/api/community/presence", json={"room": "general"}, headers=ORIGIN
+        )
+        assert resp.status == 401
+
+        resp = await client.post(
+            "/api/community/presence", json={"room": "general"}, headers=_auth(first)
+        )
+        assert (await resp.json())["count"] == 1
+
+        resp = await client.post(
+            "/api/community/presence", json={"room": "general"}, headers=_auth(second)
+        )
+        assert (await resp.json())["count"] == 2
+
+        resp = await client.get("/api/community/presence?room=general", headers=ORIGIN)
+        body = await resp.json()
+        assert body["count"] == 2
+        assert {user["name"] for user in body["users"]} == {"عمر", "سارة"}
+
+        resp = await client.post(
+            "/api/community/presence", json={"room": "nowhere"}, headers=_auth(first)
+        )
+        assert resp.status == 404
+
+
+# ── CORS ──────────────────────────────────────────────────────────────────
+
+async def test_cors_only_for_platform_origin(stores):
+    async with await _client(stores) as client:
+        resp = await client.get("/api/community/rooms/general/replies", headers=FOREIGN)
+        assert resp.status == 200
+        assert "Access-Control-Allow-Origin" not in resp.headers
+
+        resp = await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        assert resp.headers["Access-Control-Allow-Origin"] == community.PLATFORM_ORIGIN
+
+        resp = await client.options("/api/community/presence", headers=ORIGIN)
+        assert resp.status == 204
+
+
+# ── ختمة المنصة ───────────────────────────────────────────────────────────
+
+async def test_khatma_take_conflict_and_release(stores):
+    async with await _client(stores) as client:
+        first = await _register(client, "عمر")
+        second = await _register(client, "سارة")
+
+        resp = await client.post("/api/community/khatma/take", json={"juz": 5}, headers=ORIGIN)
+        assert resp.status == 401
+
+        resp = await client.post(
+            "/api/community/khatma/take", json={"juz": 31}, headers=_auth(first)
+        )
+        assert resp.status == 400
+        assert (await resp.json())["error"] == "invalid_juz"
+
+        resp = await client.post(
+            "/api/community/khatma/take", json={"juz": 5}, headers=_auth(first)
+        )
+        assert resp.status == 200
+
+        # جزء واحد لمستخدم واحد: التاني بياخد 409
+        resp = await client.post(
+            "/api/community/khatma/take", json={"juz": 5}, headers=_auth(second)
+        )
+        assert resp.status == 409
+        assert (await resp.json())["error"] == "taken"
+
+        # حجز واحد لكل مستخدم: الأول ياخد 6 فيسيب 5
+        resp = await client.post(
+            "/api/community/khatma/take", json={"juz": 6}, headers=_auth(first)
+        )
+        assert resp.status == 200
+        state = await (await client.get("/api/community/khatma", headers=ORIGIN)).json()
+        assert [item["juz"] for item in state["taken"]] == [6]
+        assert state["total"] == 30 and state["done_count"] == 0
+        assert state["taken"][0]["user"]["name"] == "عمر"
+        assert state["month"].count("-") == 1
+
+        # إعادة نفس الجزء لنفس المستخدم مش خطأ
+        resp = await client.post(
+            "/api/community/khatma/take", json={"juz": 6}, headers=_auth(first)
+        )
+        assert resp.status == 200
+
+        # مش صاحبه مايعلّمهوش خلص
+        resp = await client.post(
+            "/api/community/khatma/done", json={"juz": 6}, headers=_auth(second)
+        )
+        assert resp.status == 404
+
+        # مش صاحبه مايسيبوش
+        resp = await client.post(
+            "/api/community/khatma/release", json={"juz": 6}, headers=_auth(second)
+        )
+        assert resp.status == 404
+
+        resp = await client.post(
+            "/api/community/khatma/release", json={"juz": 6}, headers=_auth(first)
+        )
+        assert resp.status == 200
+        state = await (await client.get("/api/community/khatma", headers=ORIGIN)).json()
+        assert state["taken"] == []
+
+
+async def test_khatma_done_and_certificate(stores):
+    async with await _client(stores) as client:
+        token = await _register(client, "عمر")
+        await client.post("/api/community/khatma/take", json={"juz": 3}, headers=_auth(token))
+
+        resp = await client.get("/api/community/khatma/certificate", headers=_auth(token))
+        assert resp.status == 404
+
+        resp = await client.post(
+            "/api/community/khatma/done", json={"juz": 3}, headers=_auth(token)
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["done"] is True and body["done_at"]
+
+        resp = await client.get("/api/community/khatma/certificate", headers=_auth(token))
+        assert resp.status == 200
+        cert = await resp.json()
+        assert cert["name"] == "عمر" and cert["juz"] == 3 and cert["done_count"] == 1
+        assert cert["month"].count("-") == 1
+
+        state = await (await client.get("/api/community/khatma", headers=ORIGIN)).json()
+        assert state["done_count"] == 1
+        assert state["taken"][0]["done"] is True
+
+
+def test_hijri_month_matches_platform_calendar():
+    from datetime import datetime
+
+    assert community_extras.hijri_ymd(datetime(2027, 1, 2, 12, 0)) == (1448, 7, 24)
+    assert community_extras.current_khatma_month(datetime(2027, 2, 8, 12, 0)) == "1448-09"
