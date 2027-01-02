@@ -388,6 +388,68 @@ async def test_khatma_certificate_month_history(stores):
         assert (await resp.json())["months"] == []
 
 
+async def test_replies_tail_and_before_paging(stores):
+    async with await _client(stores) as client:
+        token = await _register(client, "عمر")
+        message_id = await _message(client, token)
+        ids = []
+        for i in range(3):
+            resp = await client.post(
+                f"/api/community/messages/{message_id}/reply",
+                json={"text": f"رد {i}"},
+                headers=_auth(token),
+            )
+            assert resp.status == 201, await resp.text()
+            ids.append((await resp.json())["reply"]["id"])
+
+        # tail=1: آخر ردّين، بترتيب تصاعدي (الأحدث في الآخر)
+        body = await (
+            await client.get("/api/community/rooms/general/replies?tail=1&limit=2", headers=ORIGIN)
+        ).json()
+        assert [r["id"] for r in body["replies"]] == ids[-2:]
+        assert body["cursor"] == ids[-1]
+        assert body["has_older"] is True and body["has_more"] is False
+
+        # before: اللي قبل الـid ده — للسحب لورا
+        body = await (
+            await client.get(
+                f"/api/community/rooms/general/replies?before={ids[1]}&limit=2", headers=ORIGIN
+            )
+        ).json()
+        assert [r["id"] for r in body["replies"]] == [ids[0]]
+        assert body["has_older"] is False and body["has_more"] is True
+
+        # من غير tail: السلوك القديم بالحرف — من الأقدم
+        body = await (
+            await client.get("/api/community/rooms/general/replies?limit=2", headers=ORIGIN)
+        ).json()
+        assert [r["id"] for r in body["replies"]] == ids[:2]
+        assert body["has_more"] is True
+
+
+async def test_reactions_tail_returns_newest_window(stores):
+    async with await _client(stores) as client:
+        first = await _register(client, "عمر")
+        second = await _register(client, "سارة")
+        m1 = await _message(client, first, "أولى")
+        m2 = await _message(client, second, "تانية")
+        await client.post(
+            f"/api/community/messages/{m1}/react", json={"emoji": "heart"}, headers=_auth(first)
+        )
+        await client.post(
+            f"/api/community/messages/{m2}/react", json={"emoji": "star"}, headers=_auth(first)
+        )
+
+        body = await (
+            await client.get(
+                "/api/community/rooms/general/reactions?tail=1&limit=1", headers=ORIGIN
+            )
+        ).json()
+        assert body["changed"] == [m2]
+        assert body["has_older"] is True
+        assert any(r["message_id"] == m2 and r["emoji"] == "star" for r in body["reactions"])
+
+
 def test_hijri_month_matches_platform_calendar():
     from datetime import datetime
 

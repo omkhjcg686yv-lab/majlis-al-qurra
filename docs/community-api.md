@@ -114,11 +114,17 @@
 | Query | معنى | الافتراضي |
 | --- | --- | --- |
 | `after` (أو `since`) | ترجّع الردود اللي `id` أكبر من الرقم ده | `0` |
+| `tail` | `1` = آخر `limit` رد بترتيب تصاعدي (الأحدث في الآخر) | مش مفعّل |
+| `before` | آخر `limit` رد أقدم من الـid ده — للسحب لورا | — |
 | `limit` | عدد | `30`، أقصى `100` |
 
 ```json
-{"ok": true, "room": "general", "replies": [], "cursor": 0}
+{"ok": true, "room": "general", "replies": [], "cursor": 0, "has_more": false, "has_older": false}
 ```
+
+- **`has_more`** = فيه ردود بعد آخر واحد رجعته (كمّل بـ`since=cursor`).
+- **`has_older`** = فيه ردود أقدم من أول واحد رجعته (كمّل بـ`before=<id أول رد>`).
+- **أول تحميل للغرفة استخدم `?tail=1&limit=100`** — ترجّع الأحدث، مش أقدم ١٠٠.
 
 - **الردود بتتسحب بالغرفة، مش بالرسالة.** مفيش endpoint بيرجّع ردود رسالة واحدة؛ الواجهة بتفلتر على `message_id` بنفسها.
 - بترجع `status='visible'` بس (المحذوف بيختفي فورًا). مرتبة بالـ`id` تصاعدي.
@@ -238,10 +244,10 @@
 
 ### 3.2 عرض التفاعلات — `GET /api/community/rooms/{room}/reactions`
 
-عام، بدون توكن. نفس `after`/`limit` (افتراضي 30، أقصى 100).
+عام، بدون توكن. نفس `after`/`limit` (افتراضي 30، أقصى 100)، ونفس `tail=1` (آخر `limit` رسالة اتغيّرت، الأحدث في الآخر) و`has_more`/`has_older`.
 
 ```json
-{"ok": true, "room": "general", "reactions": [{"message_id": 2, "emoji": "dua", "count": 1}], "changed": [2], "cursor": 12}
+{"ok": true, "room": "general", "reactions": [{"message_id": 2, "emoji": "dua", "count": 1}], "changed": [2], "cursor": 12, "has_more": false, "has_older": false}
 ```
 
 - `changed` = معرّفات الرسايل اللي تفاعلاتها اتغيرت من آخر `after`، مرتّبة بالتغيير.

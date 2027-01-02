@@ -592,6 +592,12 @@ def build_extras_app(
         return _json({"ok": True, "reply": reply}, 201 if created else 200, origin)
 
     async def list_replies(request: web.Request) -> web.Response:
+        """ردود الغرفة.
+
+        بدون ``tail``: من ``since`` (أو ``after``) للأمام — السلوك القديم بالحرف.
+        ``tail=1``: آخر ``limit`` رد، بترتيب تصاعدي (الأحدث في الآخر).
+        ``before=<id>``: آخر ``limit`` رد أقدم من الـid ده — للسحب لورا.
+        """
         origin = request.headers.get("Origin")
         room = request.match_info.get("room", "")
         if room not in ROOM_IDS:
@@ -599,22 +605,64 @@ def build_extras_app(
         if not read_limiter.allow(_peer(request)):
             return _json({"ok": False, "error": "busy"}, 429, origin)
         since = max(0, _int(request.query.get("after") or request.query.get("since")))
+        before = max(0, _int(request.query.get("before")))
+        tail = _text(request.query.get("tail"), 4) == "1"
         limit = max(1, min(_int(request.query.get("limit"), PAGE_DEFAULT), PAGE_MAX))
-        rows = await db.run(
-            lambda conn: conn.execute(
-                "SELECT * FROM replies WHERE room = ? AND id > ? AND status = 'visible'"
-                " ORDER BY id ASC LIMIT ?",
-                (room, since, limit),
-            ).fetchall()
-        )
+
+        def work(conn: sqlite3.Connection):
+            if before > 0:
+                rows = conn.execute(
+                    "SELECT * FROM replies WHERE room = ? AND id < ? AND status = 'visible'"
+                    " ORDER BY id DESC LIMIT ?",
+                    (room, before, limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+            elif tail:
+                rows = conn.execute(
+                    "SELECT * FROM replies WHERE room = ? AND status = 'visible'"
+                    " ORDER BY id DESC LIMIT ?",
+                    (room, limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM replies WHERE room = ? AND id > ? AND status = 'visible'"
+                    " ORDER BY id ASC LIMIT ?",
+                    (room, since, limit),
+                ).fetchall()
+            first = int(rows[0]["id"]) if rows else 0
+            last = int(rows[-1]["id"]) if rows else 0
+            has_more = False
+            has_older = False
+            if rows:
+                has_more = conn.execute(
+                    "SELECT 1 FROM replies WHERE room = ? AND id > ? AND status = 'visible' LIMIT 1",
+                    (room, last),
+                ).fetchone() is not None
+                has_older = conn.execute(
+                    "SELECT 1 FROM replies WHERE room = ? AND id < ? AND status = 'visible' LIMIT 1",
+                    (room, first),
+                ).fetchone() is not None
+            return rows, first, last, has_more, has_older
+
+        rows, first, last, has_more, has_older = await db.run(work)
         authors = await asyncio.to_thread(_authors_for, [row["user_id"] for row in rows])
         replies = [
             _reply_dict(row, authors.get(int(row["user_id"]), {"id": int(row["user_id"]), "name": "عضو", "avatar": ""}), 0)
             for row in rows
         ]
-        cursor = int(rows[-1]["id"]) if rows else since
+        cursor = last if rows else (before or since)
         return _json(
-            {"ok": True, "room": room, "replies": replies, "cursor": cursor}, 200, origin
+            {
+                "ok": True,
+                "room": room,
+                "replies": replies,
+                "cursor": cursor,
+                "has_more": has_more,
+                "has_older": has_older,
+            },
+            200,
+            origin,
         )
 
     async def delete_message(request: web.Request) -> web.Response:
@@ -742,6 +790,11 @@ def build_extras_app(
         return _json({"ok": True, "counts": counts, "mine": mine}, 200, origin)
 
     async def list_reactions(request: web.Request) -> web.Response:
+        """عدّادات التفاعلات.
+
+        بدون ``tail``: التغييرات اللي بعد ``since`` (السلوك القديم).
+        ``tail=1``: آخر ``limit`` رسالة اتغيّرت، الأحدث في الآخر.
+        """
         origin = request.headers.get("Origin")
         room = request.match_info.get("room", "")
         if room not in ROOM_IDS:
@@ -749,14 +802,23 @@ def build_extras_app(
         if not read_limiter.allow(_peer(request)):
             return _json({"ok": False, "error": "busy"}, 429, origin)
         since = max(0, _int(request.query.get("after") or request.query.get("since")))
+        tail = _text(request.query.get("tail"), 4) == "1"
         limit = max(1, min(_int(request.query.get("limit"), PAGE_DEFAULT), PAGE_MAX))
 
         def work(conn: sqlite3.Connection):
-            changed_rows = conn.execute(
-                "SELECT message_id, MAX(seq) AS s FROM reactions WHERE room = ? AND seq > ?"
-                " GROUP BY message_id ORDER BY s ASC LIMIT ?",
-                (room, since, limit),
-            ).fetchall()
+            if tail:
+                changed_rows = conn.execute(
+                    "SELECT message_id, MAX(seq) AS s FROM reactions WHERE room = ?"
+                    " GROUP BY message_id ORDER BY s DESC LIMIT ?",
+                    (room, limit),
+                ).fetchall()
+                changed_rows = list(reversed(changed_rows))
+            else:
+                changed_rows = conn.execute(
+                    "SELECT message_id, MAX(seq) AS s FROM reactions WHERE room = ? AND seq > ?"
+                    " GROUP BY message_id ORDER BY s ASC LIMIT ?",
+                    (room, since, limit),
+                ).fetchall()
             ids = [int(row["message_id"]) for row in changed_rows]
             cursor = since
             if changed_rows:
@@ -776,9 +838,19 @@ def build_extras_app(
                             "count": int(row["n"]),
                         }
                     )
-            return items, ids, cursor
+            has_more = False
+            has_older = False
+            if changed_rows:
+                low = min(int(row["s"]) for row in changed_rows)
+                has_more = conn.execute(
+                    "SELECT 1 FROM reactions WHERE room = ? AND seq > ? LIMIT 1", (room, cursor)
+                ).fetchone() is not None
+                has_older = conn.execute(
+                    "SELECT 1 FROM reactions WHERE room = ? AND seq < ? LIMIT 1", (room, low)
+                ).fetchone() is not None
+            return items, ids, cursor, has_more, has_older
 
-        items, ids, cursor = await db.run(work)
+        items, ids, cursor, has_more, has_older = await db.run(work)
         return _json(
             {
                 "ok": True,
@@ -786,12 +858,12 @@ def build_extras_app(
                 "reactions": items,
                 "changed": ids,
                 "cursor": cursor,
+                "has_more": has_more,
+                "has_older": has_older,
             },
             200,
             origin,
         )
-
-    # ── الحضور ────────────────────────────────────────────────────────────
 
     async def beat_presence(request: web.Request) -> web.Response:
         origin = request.headers.get("Origin")
