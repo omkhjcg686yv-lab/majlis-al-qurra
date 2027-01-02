@@ -1006,6 +1006,30 @@ def build_extras_app(
     # مسار إشراف واحد فقط: حذف رد. لا حذف مستخدمين ولا تعديل منشورات.
     # المصادقة بسرّ القراءة نفسه (read_token) اللي بيستخدمه /review.
 
+    async def admin_delete_message(request: web.Request) -> web.Response:
+        """إشراف المالك: حذف رسالة أي حد (نفس سرّ القراءة)."""
+        origin = request.headers.get("Origin")
+        supplied = _viewer(request)
+        if not admin_token or not supplied or not secrets.compare_digest(supplied, admin_token):
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        message_id = _int(request.match_info.get("message_id"))
+        if message_id <= 0:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        found = await asyncio.to_thread(_message_row, message_id)
+        if found is None:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        await db.run(
+            lambda conn: (
+                conn.execute("DELETE FROM replies WHERE message_id = ?", (message_id,)),
+                conn.execute("DELETE FROM reactions WHERE message_id = ?", (message_id,)),
+            )
+        )
+        removed = await asyncio.to_thread(_delete_message_row, message_id)
+        if not removed:
+            return _json({"ok": False, "error": "unavailable"}, 503, origin)
+        logger.info("admin deleted community message id=%s", message_id)
+        return _json({"ok": True, "deleted": True, "id": message_id}, 200, origin)
+
     async def admin_delete_reply(request: web.Request) -> web.Response:
         origin = request.headers.get("Origin")
         supplied = _viewer(request)
@@ -1059,6 +1083,9 @@ def build_extras_app(
     admin_path = "/admin/community/replies/{reply_id}/delete"
     app.router.add_route("OPTIONS", admin_path, preflight)
     app.router.add_route("POST", admin_path, admin_delete_reply)
+    admin_msg_path = "/admin/community/messages/{message_id}/delete"
+    app.router.add_route("OPTIONS", admin_msg_path, preflight)
+    app.router.add_route("POST", admin_msg_path, admin_delete_message)
     return app
 
 
