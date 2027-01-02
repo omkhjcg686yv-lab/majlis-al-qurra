@@ -64,6 +64,12 @@ IMAGE_MAX_BYTES = 160 * 1024
 
 HIDE_AFTER_REPORTS = 2
 
+# كود استرجاع الحساب: ١٠ حروف من أبجدية من غير الحروف اللي بتتلخبط في الكتابة
+RECOVERY_LEN = 10
+RECOVERY_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+RECOVER_LIMIT = (5, 3600)          # محاولات استرجاع لكل عنوان في الساعة
+RECOVERY_ISSUE_LIMIT = (3, 3600)   # تبديل كود لكل مستخدم في الساعة
+
 # (عدد الطلبات، النافذة بالثواني)
 POST_LIMIT = (3, 60)
 COMMENT_LIMIT = (8, 60)
@@ -87,7 +93,8 @@ CREATE TABLE IF NOT EXISTS users (
     avatar_type TEXT,
     avatar_v    INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
-    last_seen   TEXT NOT NULL
+    last_seen   TEXT NOT NULL,
+    recovery_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS posts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +226,26 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def new_recovery_code() -> str:
+    """كود استرجاع عشوائي آمن (١٠ حروف) من أبجدية من غير الحروف المتلخبطة."""
+    return "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(RECOVERY_LEN))
+
+
+def normalize_recovery_code(value) -> str:
+    """ينضّف مدخل المستخدم: حروف كبيرة، شيل الشُرَط والمسافات، وتوحيد المتشابه (O→0، I/L→1)."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"[^0-9A-Za-z]", "", value).upper()
+    for wrong, right in (("O", "0"), ("I", "1"), ("L", "1")):
+        cleaned = cleaned.replace(wrong, right)
+    return cleaned[: RECOVERY_LEN + 8]
+
+
+def format_recovery_code(code: str) -> str:
+    """شكل مقروء للعرض: ``XXXX-XXXX-XX``."""
+    return f"{code[:4]}-{code[4:8]}-{code[8:]}"
+
+
 def default_db_path() -> str:
     """ملف المجتمع: بجانب قاعدة البوت إن كانت SQLite، وإلا في /data."""
     override = os.environ.get("COMMUNITY_DB_PATH", "").strip()
@@ -264,7 +291,27 @@ class CommunityStore:
     def _schema(self, conn: sqlite3.Connection) -> None:
         if not self._ready:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
             self._ready = True
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """أعمدة اتضافت بعد أول نشر.
+
+        ``CREATE TABLE IF NOT EXISTS`` مش بيضيف عمود على جدول موجود، فالقاعدة
+        الحقيقية على /data لازم تتظبط بـ``ALTER TABLE`` — مرة واحدة، وبفحص
+        ``PRAGMA table_info`` الأول عشان تتكرر بأمان.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if "recovery_hash" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT NOT NULL DEFAULT ''")
+            logger.info("community users: added recovery_hash column")
+        # الفهرس بعد العمود دايمًا: على قاعدة قديمة العمود مش موجود وقت SCHEMA،
+        # فتعريف الفهرس جوه SCHEMA كان بيوقّع الترقية كلها (اتمسك باختبار).
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS users_recovery ON users (recovery_hash)"
+            " WHERE recovery_hash <> ''"
+        )
 
     async def run(self, work):
         """ينفّذ work(conn) في خيط منفصل ويعيد نتيجته."""
@@ -388,6 +435,8 @@ def build_community_app(
     like_limiter = RateLimiter(*LIKE_LIMIT)
     report_limiter = RateLimiter(*REPORT_LIMIT)
     message_limiter = RateLimiter(*MESSAGE_LIMIT)
+    recover_limiter = RateLimiter(*RECOVER_LIMIT)
+    recovery_issue_limiter = RateLimiter(*RECOVERY_ISSUE_LIMIT)
 
     async def _body(request: web.Request, origin: str | None):
         """جسم JSON أو (None، رد جاهز)."""
@@ -436,14 +485,25 @@ def build_community_app(
             return _json({"ok": False, "error": "busy"}, 429, origin)
 
         token = secrets.token_urlsafe(32)
+        recovery_code = new_recovery_code()
         stamp = _stamp()
         blob, kind = (avatar if avatar else (None, None))
 
         def work(conn: sqlite3.Connection) -> int:
             cur = conn.execute(
-                "INSERT INTO users (token_hash, name, avatar, avatar_type, avatar_v, created_at, last_seen)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (hash_token(token), name, blob, kind, 1 if blob else 0, stamp, stamp),
+                "INSERT INTO users (token_hash, name, avatar, avatar_type, avatar_v, created_at,"
+                " last_seen, recovery_hash)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    hash_token(token),
+                    name,
+                    blob,
+                    kind,
+                    1 if blob else 0,
+                    stamp,
+                    stamp,
+                    hash_token(recovery_code),
+                ),
             )
             return int(cur.lastrowid)
 
@@ -453,6 +513,7 @@ def build_community_app(
             {
                 "ok": True,
                 "token": token,
+                "recovery_code": format_recovery_code(recovery_code),
                 "user": {
                     "id": user_id,
                     "name": name,
@@ -514,6 +575,79 @@ def build_community_app(
                     "id": row["id"],
                     "name": name,
                     "avatar": _avatar_url(row["id"], version) if (avatar or row["has_avatar"]) else "",
+                },
+            },
+            200,
+            origin,
+        )
+
+    async def issue_recovery_code(request: web.Request) -> web.Response:
+        """زرار «اعمل كود استرجاع»: كود جديد يبدّل القديم، ويتعرض مرة واحدة بس."""
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        row, _token = await _me(request)
+        if row is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        if not recovery_issue_limiter.allow(f"u{row['id']}"):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        code = new_recovery_code()
+        await db.run(
+            lambda conn: conn.execute(
+                "UPDATE users SET recovery_hash = ? WHERE id = ?",
+                (hash_token(code), row["id"]),
+            )
+        )
+        logger.info("community recovery code issued user=%s", row["id"])
+        return _json({"ok": True, "recovery_code": format_recovery_code(code)}, 200, origin)
+
+    async def recover(request: web.Request) -> web.Response:
+        """استرجاع حساب بكود: توكن جديد، القديم يبطل، والكود يتجدّد ويتعرض مرة واحدة."""
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        if not recover_limiter.allow(_peer(request)):
+            return _json({"ok": False, "error": "slow_down"}, 429, origin)
+        payload, error = await _body(request, origin)
+        if error is not None:
+            return error
+        code = normalize_recovery_code(payload.get("code"))
+        if len(code) != RECOVERY_LEN:
+            return _json({"ok": False, "error": "invalid_code"}, 400, origin)
+        digest = hash_token(code)
+        token = secrets.token_urlsafe(32)
+        fresh_code = new_recovery_code()
+
+        def work(conn: sqlite3.Connection):
+            row = conn.execute(
+                "SELECT id, name, avatar_v, (avatar IS NOT NULL) AS has_avatar"
+                " FROM users WHERE recovery_hash = ?",
+                (digest,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE users SET token_hash = ?, recovery_hash = ?, last_seen = ? WHERE id = ?",
+                (hash_token(token), hash_token(fresh_code), _stamp(), row["id"]),
+            )
+            return row
+
+        row = await db.run(work)
+        if row is None:
+            logger.info("community recover failed peer=%s", _peer(request))
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        logger.info("community recover ok user=%s", row["id"])
+        return _json(
+            {
+                "ok": True,
+                "token": token,
+                "recovery_code": format_recovery_code(fresh_code),
+                "user": {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "avatar": _avatar_url(row["id"], row["avatar_v"]) if row["has_avatar"] else "",
                 },
             },
             200,
@@ -1177,6 +1311,8 @@ def build_community_app(
         ("POST", "/register", register),
         ("GET", "/me", get_me),
         ("POST", "/me", update_me),
+        ("POST", "/recovery-code", issue_recovery_code),
+        ("POST", "/recover", recover),
         ("GET", "/boards", list_boards),
         ("GET", "/boards/{board}/posts", list_posts),
         ("POST", "/boards/{board}/posts", create_post),

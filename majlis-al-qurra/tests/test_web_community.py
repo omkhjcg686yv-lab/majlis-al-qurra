@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import sqlite3
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -555,3 +556,179 @@ async def test_chat_reads_survive_shared_ip_traffic(store):
             codes.append(resp.status)
         assert set(codes) == {200}, codes[-5:]
         assert community.CHAT_READ_LIMIT[0] > community.IP_LIMIT[0]
+
+
+# ── كود استرجاع الحساب ────────────────────────────────────────────────────
+
+def test_recovery_code_shape_and_normalization():
+    code = community.new_recovery_code()
+    assert len(code) == community.RECOVERY_LEN
+    assert set(code) <= set(community.RECOVERY_ALPHABET)
+    shown = community.format_recovery_code(code)
+    assert shown.count("-") == 2
+    assert len(shown) == community.RECOVERY_LEN + 2
+    # نفس الكود بأي شكل كتابة يوصل لنفس الناتج
+    assert community.normalize_recovery_code(shown) == code
+    assert community.normalize_recovery_code(shown.lower()) == code
+    assert community.normalize_recovery_code("  " + shown.replace("-", " ") + "  ") == code
+    assert community.normalize_recovery_code("O0I1L1") == "001111"
+    assert community.normalize_recovery_code(None) == ""
+
+
+async def test_register_returns_recovery_code_once(store):
+    async with await _client(store) as client:
+        body = await _register(client)
+        code = body["recovery_code"]
+        assert code and code != body["token"]
+        assert len(community.normalize_recovery_code(code)) == community.RECOVERY_LEN
+        me = await (await client.get("/api/community/me", headers=_auth(body["token"]))).json()
+        assert "recovery_code" not in me
+
+
+async def test_recover_rotates_token_and_code(store):
+    async with await _client(store) as client:
+        reg = await _register(client, "عمر")
+        old_token, old_code = reg["token"], reg["recovery_code"]
+
+        resp = await client.post(
+            "/api/community/recover", json={"code": old_code}, headers=ORIGIN
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        new_token, new_code = body["token"], body["recovery_code"]
+        assert body["user"]["name"] == "عمر"
+        assert new_token != old_token and new_code != old_code
+
+        # التوكن القديم بطل خلاص
+        assert (await client.get("/api/community/me", headers=_auth(old_token))).status == 401
+        assert (await client.get("/api/community/me", headers=_auth(new_token))).status == 200
+
+        # الكود القديم استخدام واحد: بطل
+        resp = await client.post("/api/community/recover", json={"code": old_code}, headers=ORIGIN)
+        assert resp.status == 404
+        # والكود الجديد شغال
+        resp = await client.post("/api/community/recover", json={"code": new_code}, headers=ORIGIN)
+        assert resp.status == 200
+
+
+async def test_recover_rejects_bad_and_unknown_codes(store):
+    async with await _client(store) as client:
+        await _register(client)
+        resp = await client.post("/api/community/recover", json={"code": "SHORT"}, headers=ORIGIN)
+        assert resp.status == 400
+        assert (await resp.json())["error"] == "invalid_code"
+
+        resp = await client.post("/api/community/recover", json={}, headers=ORIGIN)
+        assert resp.status == 400
+
+        resp = await client.post(
+            "/api/community/recover", json={"code": "ZZZZZZZZZZ"}, headers=ORIGIN
+        )
+        assert resp.status == 404
+        assert (await resp.json())["error"] == "not_found"
+
+
+async def test_recover_rate_limited_per_ip(store):
+    async with await _client(store) as client:
+        await _register(client)
+        codes = []
+        for _ in range(community.RECOVER_LIMIT[0] + 1):
+            resp = await client.post(
+                "/api/community/recover", json={"code": "ZZZZZZZZZZ"}, headers=ORIGIN
+            )
+            codes.append(resp.status)
+        assert codes[0] == 404
+        assert codes[-1] == 429
+        assert codes.count(429) == 1
+
+
+async def test_recovery_code_button_rotates(store):
+    async with await _client(store) as client:
+        reg = await _register(client)
+        token, first = reg["token"], reg["recovery_code"]
+
+        resp = await client.post("/api/community/recovery-code", headers=ORIGIN)
+        assert resp.status == 401
+
+        resp = await client.post("/api/community/recovery-code", headers=_auth(token))
+        assert resp.status == 200
+        second = (await resp.json())["recovery_code"]
+        assert second != first
+
+        # القديم بطل، والجديد شغال
+        assert (
+            await client.post("/api/community/recover", json={"code": first}, headers=ORIGIN)
+        ).status == 404
+        assert (
+            await client.post("/api/community/recover", json={"code": second}, headers=ORIGIN)
+        ).status == 200
+
+
+async def test_existing_database_migrates_and_keeps_working(tmp_path, monkeypatch):
+    """قاعدة من الشكل القديم بالظبط (نفس ما كان منشورًا قبل الميزة) — زي اللي على /data.
+
+    الشكل القديم = نفس SCHEMA الحالي من غير عمود recovery_hash، وده اللي كان
+    بيتبني في اللايف. الترقية لازم تضيف العمود وتسبّب البيانات والتوكنات كما هي.
+    """
+    legacy_schema = community.SCHEMA.replace(
+        ",\n    recovery_hash TEXT NOT NULL DEFAULT ''", ""
+    )
+    assert "recovery_hash" not in legacy_schema
+
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(legacy_schema)
+    token = "legacy-token-from-before-the-feature"
+    stamp = "2026-12-01T10:00:00+02:00"
+    conn.execute(
+        "INSERT INTO users (id, token_hash, name, avatar_v, created_at, last_seen)"
+        " VALUES (1, ?, ?, 0, ?, ?)",
+        (community.hash_token(token), "عمر", stamp, stamp),
+    )
+    conn.execute(
+        "INSERT INTO posts (board, user_id, text, created_at) VALUES ('quran', 1, ?, ?)",
+        ("منشور قديم", stamp),
+    )
+    conn.execute(
+        "INSERT INTO messages (room, user_id, text, created_at) VALUES ('general', 1, ?, ?)",
+        ("رسالة قديمة", stamp),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("COMMUNITY_DB_PATH", str(path))
+    store = community.CommunityStore(str(path))
+    async with await _client(store) as client:
+        # التوكن القديم لسه شغال بعد الترقية
+        resp = await client.get("/api/community/me", headers=_auth(token))
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["user"]["name"] == "عمر"
+
+        # والبيانات القديمة زي ما هي
+        posts = await (
+            await client.get("/api/community/boards/quran/posts", headers=ORIGIN)
+        ).json()
+        assert [p["text"] for p in posts["posts"]] == ["منشور قديم"]
+        room = await (
+            await client.get("/api/community/rooms/general/messages", headers=ORIGIN)
+        ).json()
+        assert [m["text"] for m in room["messages"]] == ["رسالة قديمة"]
+
+        # ويقدر ياخد كود استرجاع بالزرار ويسترجع بيه
+        resp = await client.post("/api/community/recovery-code", headers=_auth(token))
+        assert resp.status == 200
+        code = (await resp.json())["recovery_code"]
+
+        resp = await client.post("/api/community/recover", json={"code": code}, headers=ORIGIN)
+        assert resp.status == 200
+        fresh = (await resp.json())["token"]
+        assert (await client.get("/api/community/me", headers=_auth(fresh))).status == 200
+        assert (await client.get("/api/community/me", headers=_auth(token))).status == 401
+
+    # الترقية idempotent: فتح تاني على نفس القاعدة مش بيفشل ولا بيلمس حاجة
+    again = community.CommunityStore(str(path))
+
+    def check(c):
+        return {row[1] for row in c.execute("PRAGMA table_info(users)")}
+
+    assert "recovery_hash" in await again.run(check)
