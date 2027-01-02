@@ -297,6 +297,21 @@ def _authors_for(user_ids) -> dict[int, dict]:
     return out
 
 
+def _message_owner(message_id: int) -> int:
+    """صاحب الرسالة الأصلية (0 لو مش موجودة) — لصلاحية حذف الردود عليها."""
+    conn = _community_connect()
+    if conn is None:
+        return 0
+    try:
+        row = conn.execute("SELECT user_id FROM messages WHERE id = ?", (message_id,)).fetchone()
+    except sqlite3.Error:
+        logger.debug("community message owner lookup failed", exc_info=True)
+        return 0
+    finally:
+        conn.close()
+    return 0 if row is None else int(row[0])
+
+
 def _message_room(message_id: int) -> str | None:
     """غرفة الرسالة إن كانت موجودة وظاهرة، وإلا None."""
     conn = _community_connect()
@@ -520,6 +535,38 @@ def build_extras_app(
         return _json(
             {"ok": True, "room": room, "replies": replies, "cursor": cursor}, 200, origin
         )
+
+    async def delete_reply(request: web.Request) -> web.Response:
+        """حذف ناعم: صاحب الرد أو صاحب الرسالة الأصلية، ويختفي من القراءة فورًا."""
+        origin = request.headers.get("Origin")
+        blocked = _guard(request, origin)
+        if blocked is not None:
+            return blocked
+        user = await _me(request)
+        if user is None:
+            return _json({"ok": False, "error": "unauthorized"}, 401, origin)
+        reply_id = _int(request.match_info.get("reply_id"))
+        if reply_id <= 0:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        row = await db.run(
+            lambda conn: conn.execute(
+                "SELECT id, message_id, user_id, status FROM replies WHERE id = ?", (reply_id,)
+            ).fetchone()
+        )
+        if row is None or row["status"] != "visible":
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        parent_owner = await asyncio.to_thread(_message_owner, int(row["message_id"]))
+        if int(row["user_id"]) != int(user["id"]) and parent_owner != int(user["id"]):
+            return _json({"ok": False, "error": "forbidden"}, 403, origin)
+        changed = await db.run(
+            lambda conn: conn.execute(
+                "UPDATE replies SET status = 'deleted' WHERE id = ? AND status = 'visible'",
+                (reply_id,),
+            ).rowcount
+        )
+        if not changed:
+            return _json({"ok": False, "error": "not_found"}, 404, origin)
+        return _json({"ok": True, "id": reply_id, "deleted": True}, 200, origin)
 
     # ── التفاعلات ─────────────────────────────────────────────────────────
 
@@ -872,6 +919,7 @@ def build_extras_app(
 
     routes = [
         ("POST", "/messages/{message_id}/reply", add_reply),
+        ("POST", "/replies/{reply_id}/delete", delete_reply),
         ("GET", "/rooms/{room}/replies", list_replies),
         ("POST", "/messages/{message_id}/react", toggle_reaction),
         ("GET", "/rooms/{room}/reactions", list_reactions),

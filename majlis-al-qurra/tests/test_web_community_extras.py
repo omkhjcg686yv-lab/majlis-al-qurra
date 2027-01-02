@@ -321,3 +321,81 @@ def test_hijri_month_matches_platform_calendar():
 
     assert community_extras.hijri_ymd(datetime(2027, 1, 2, 12, 0)) == (1448, 7, 24)
     assert community_extras.current_khatma_month(datetime(2027, 2, 8, 12, 0)) == "1448-09"
+
+
+# ── حذف الردود ────────────────────────────────────────────────────────────
+
+async def test_reply_delete_permissions_and_visibility(stores):
+    async with await _client(stores) as client:
+        owner = await _register(client, "عمر")          # صاحب الرسالة الأصلية
+        author = await _register(client, "سارة")        # صاحبة الرد
+        stranger = await _register(client, "خالد")      # لا علاقة له
+        message_id = await _message(client, owner)
+
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "رد"},
+            headers=_auth(author),
+        )
+        reply_id = (await resp.json())["reply"]["id"]
+
+        # بدون توكن / توكن غلط
+        resp = await client.post(f"/api/community/replies/{reply_id}/delete", headers=ORIGIN)
+        assert resp.status == 401
+        resp = await client.post(
+            f"/api/community/replies/{reply_id}/delete",
+            headers={**ORIGIN, "Authorization": "Bearer nope"},
+        )
+        assert resp.status == 401
+
+        # غريب: 403
+        resp = await client.post(
+            f"/api/community/replies/{reply_id}/delete", headers=_auth(stranger)
+        )
+        assert resp.status == 403
+        assert (await resp.json())["error"] == "forbidden"
+
+        # مش موجود: 404
+        resp = await client.post("/api/community/replies/99999/delete", headers=_auth(owner))
+        assert resp.status == 404
+
+        # صاحب الرسالة الأصلية يقدر يحذف
+        resp = await client.post(
+            f"/api/community/replies/{reply_id}/delete", headers=_auth(owner)
+        )
+        assert resp.status == 200
+        assert (await resp.json())["deleted"] is True
+
+        # اختفى من القراءة فورًا
+        body = await (
+            await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        ).json()
+        assert body["replies"] == []
+
+        # حذف تاني: 404 (مش ظاهر أصلاً)
+        resp = await client.post(
+            f"/api/community/replies/{reply_id}/delete", headers=_auth(author)
+        )
+        assert resp.status == 404
+
+
+async def test_reply_delete_by_author(stores):
+    async with await _client(stores) as client:
+        owner = await _register(client, "عمر")
+        author = await _register(client, "سارة")
+        message_id = await _message(client, owner)
+        resp = await client.post(
+            f"/api/community/messages/{message_id}/reply",
+            json={"text": "رد"},
+            headers=_auth(author),
+        )
+        reply_id = (await resp.json())["reply"]["id"]
+
+        resp = await client.post(
+            f"/api/community/replies/{reply_id}/delete", headers=_auth(author)
+        )
+        assert resp.status == 200
+        body = await (
+            await client.get("/api/community/rooms/general/replies", headers=ORIGIN)
+        ).json()
+        assert body["replies"] == []
